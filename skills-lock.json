@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "skills": {
+    "commitlingo": {
+      "source": "mkolya31/commitlingo",
+      "ref": "138394f69d666eb8b370c60b24deeb32d9bc13bd",
+      "commit": "138394f69d666eb8b370c60b24deeb32d9bc13bd",
+      "sourceType": "github",
+      "skillPath": "skills/commitlingo/SKILL.md",
+      "computedHash": "14d09e01f35b5840d444bd198d533b1dfea4605805f70e71f4f186264e0ad62c",
+      "installMode": "copy"
+    }
+  }
+}
