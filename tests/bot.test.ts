@@ -1,3 +1,4 @@
+import { completeSprouting, emptyContainer, readSprouting, startSoaking } from "../src/sprouting.js";
 import { pending } from "../src/scheduling.js";
 import { DAY_MS } from "../src/procedures.js";
 import { Bot, type Context } from "grammy";
@@ -217,6 +218,7 @@ describe("Telegram bot runtime", () => {
                 text: "🧽 Помыли поддон",
               },
             ],
+            [{ callback_data: "sprout", text: "🌱 Проращивание" }],
             [{ callback_data: "status", text: "📋 Статус" }],
           ],
         }),
@@ -610,4 +612,222 @@ it("restores one overdue reminder after undo and preserves its identity on resta
   expect(log.callsFor("sendMessage")).toHaveLength(0);
   expect(water()).toEqual(restored);
   expect(db.prepare("SELECT COUNT(*) FROM care_events").pluck().get()).toBe(1);
+});
+
+const hour = DAY_MS / 24;
+function sproutFixture() {
+  const db = createDatabase();
+  const bot = createInitializedBot();
+  const api = mockTelegramApi(bot);
+  let time = NOW_MS;
+  const runtime = createBotRuntime(config, db, bot, () => time);
+  let update = 100;
+  const click = (data: string, user = createUser(), chat = ALLOWED_CHAT_ID) =>
+    bot.handleUpdate(createCallbackUpdate(data, ++update, user, chat));
+  const state = () => readSprouting(db, ALLOWED_CHAT_ID);
+  const last = (method = "sendMessage") => api.callsFor(method).at(-1)!.payload;
+  return { db, bot, api, runtime, click, state, last, setHours: (h: number) => { time = NOW_MS + h * hour; } };
+}
+
+it("shares stock and stage text between status and a separate panel, with only valid actions", async () => {
+  const { db, state, last, click, setHours } = sproutFixture();
+  const mark = {
+    actorDisplayName: "Максим", actorUsername: null, actorTelegramUserId: 42,
+    nowMs: NOW_MS, chatId: ALLOWED_CHAT_ID,
+  };
+  const start = () => startSoaking(db, state().startVersion, mark);
+  const next = () => completeSprouting(db, state().action!, mark);
+  const begin = "🌱 Начать замачивание";
+  const drain = "💧 Завершить замачивание";
+  const transfer = "📦 Переложить в контейнер";
+  const empty = "📭 Корм закончился";
+  async function verify(buttons: string[], ...lines: string[]) {
+    await click("sprout");
+    const panel = last();
+    const keyboard = panel.reply_markup as { inline_keyboard: { text: string }[][] };
+    expect(keyboard.inline_keyboard.flat().map(b => b.text)).toEqual(buttons);
+    for (const line of lines) expect(panel.text).toContain(line);
+    await click("status");
+    if (state().hasHistory) expect(last().text).toContain(panel.text);
+    else expect(last().text).not.toContain("🌱 Проращивание");
+  }
+  await verify([begin], "Готового корма нет", "Начните замачивание");
+  start();
+  await verify([drain], "Готового корма нет", "Замачивание с 24 июля, 19:40",
+    "Завершить замачивание до 25 июля, 07:40", "🟢 Осталось 12 часов");
+  setHours(12);
+  await verify([drain], "🟡 Пора");
+  setHours(14);
+  await verify([drain], "🔴 Просрочено на 2 часа");
+  setHours(0);
+  next();
+  await verify([transfer], "Готового корма нет", "Проращивание с 24 июля, 19:40",
+    "Переложить в контейнер до 25 июля, 07:40");
+  next();
+  await verify([begin, empty], "Готовый корм есть", "Переложили в контейнер: Максим · 24 июля, 19:40");
+  start();
+  await verify([drain, empty], "Готовый корм есть", "Замачивание с");
+  next();
+  await verify([transfer, empty], "Готовый корм есть", "Проращивание с");
+  next();
+  emptyContainer(db, state().stock!.id, mark);
+  await verify([begin], "Корм закончился: Максим · 24 июля, 19:40", "Начните замачивание");
+});
+
+function button(payload: Record<string, unknown>, row = 0) {
+  const markup = payload.reply_markup as { inline_keyboard: { callback_data: string }[][] };
+  return markup.inline_keyboard[row]![0]!.callback_data;
+}
+
+it.each(["panel", "reminder"])("handles both stages from the %s and retires reminders", async via => {
+  const { click, state, last, api, runtime, setHours, db } = sproutFixture();
+  await click("sprout");
+  const start = button(last());
+  await click(start, createUser(), -999);
+  expect(state().hasHistory).toBe(false);
+  await Promise.all([click(start), click(start, createUser(7, "Анна"))]);
+  expect(state().stage?.kind).toBe("start");
+  for (const [hours, label] of [[12, "завершить замачивание"], [24, "переложить корм в контейнер"]] as const) {
+    await click("sprout");
+    const panel = button(last());
+    const action = state().action!;
+    setHours(hours);
+    await runtime.check();
+    const notice = api.callsFor("sendMessage").find(c => String(c.payload.text).includes(label))!;
+    expect(notice.payload.text).toContain("🟡");
+    const data = button(notice.payload);
+    expect(data).toBe(`action:${action.id}`);
+    await click(data, createUser(), -999);
+    expect(state().action).toEqual(action);
+    await click(via === "panel" ? panel : data);
+    const after = state();
+    expect(after.stage?.kind).toBe(action.kind);
+    expect(api.callsFor("editMessageText").some(c =>
+      String(c.payload.text).startsWith("✅") && JSON.stringify(c.payload.reply_markup) === '{"inline_keyboard":[]}')).toBe(true);
+    await click(data);
+    await click(panel);
+    expect(last("answerCallbackQuery").text).toContain("не актуально");
+    expect(state()).toEqual(after);
+  }
+  expect(state()).toMatchObject({ available: true, action: undefined });
+  expect(db.prepare("SELECT * FROM action_notifications WHERE sync='closed'").all()).toHaveLength(2);
+  expect(db.prepare("SELECT * FROM care_events").all()).toHaveLength(0);
+});
+
+it("serializes simultaneous presses from the panel and a delivered notification", async () => {
+  const { click, state, last, db, runtime, setHours } = sproutFixture();
+  await click("sprout:start:0");
+  await click("sprout");
+  const panel = button(last());
+  setHours(12);
+  await runtime.check();
+  const data = button(last());
+  await Promise.all([click(panel), click(data, createUser(7, "Анна"))]);
+  expect(state().action).toMatchObject({ kind: "transfer", dueAtMs: NOW_MS + 24 * hour });
+  expect(db.prepare("SELECT kind FROM sprout_events ORDER BY id").pluck().all()).toEqual(["start", "drain"]);
+  expect(last("answerCallbackQuery").text).toContain("не актуально");
+});
+
+it("updates the panel, confirms each mark and limits undo to its author", async () => {
+  const { click, last, state, api, db, setHours } = sproutFixture();
+  await click("sprout");
+  let panel = last();
+  let undo = "";
+  for (const [row, label, expected] of [
+    [0, "🌱 Замачивание начато", "Завершить замачивание"],
+    [0, "💧 Замачивание завершено", "Переложить в контейнер"],
+    [0, "📦 Корм переложен в контейнер", "Готовый корм есть"],
+    [1, "📭 Корм закончился", "Готового корма нет"],
+  ] as const) {
+    await click(button(panel, row));
+    expect(last().text).toBe(`✅ ${label}\nМаксим · 24 июля, 19:40`);
+    expect(last().reply_markup).toMatchObject({ inline_keyboard: [[{ text: "↩️ Отменить" }]] });
+    undo = button(last());
+    panel = last("editMessageText");
+    expect(panel.message_id).toBe(100);
+    expect(panel.text).toContain(expected);
+  }
+  expect(db.prepare("SELECT confirmation_message_id FROM sprout_events ORDER BY id").pluck().all())
+    .toEqual([101, 102, 103, 104]);
+  setHours(1);
+  await click(undo, createUser(7, "Анна"));
+  expect(last("answerCallbackQuery").text).toContain("только создатель");
+  expect(state().available).toBe(false);
+  await click(undo);
+  expect(state().available).toBe(true);
+  expect(api.callsFor("editMessageText").at(-2)?.payload).toMatchObject({
+    message_id: 104, text: expect.stringContaining("↩️ Отменено: Максим · 24 июля, 20:40"),
+    reply_markup: { inline_keyboard: [] },
+  });
+  expect(last("editMessageText").text).toContain("Готовый корм есть");
+  await click(undo);
+  expect(last("answerCallbackQuery").text).toContain("не актуально");
+});
+
+it("restores the panel and one overdue reminder after undoing a reminder transition", async () => {
+  const { click, state, last, api, runtime, setHours } = sproutFixture();
+  await click("sprout");
+  await click(button(last()));
+  const original = state().action!;
+  setHours(14);
+  await runtime.check();
+  const data = button(last());
+  await click(data);
+  expect(last("editMessageText").text).toContain("Переложить в контейнер");
+  await click(button(last()));
+  const restored = state().action!;
+  expect(restored.id).not.toBe(original.id);
+  expect(restored.dueAtMs).toBe(original.dueAtMs);
+  expect(last("editMessageText").text).toContain("Завершить замачивание");
+  await click(data);
+  expect(state().action).toEqual(restored);
+  const count = api.callsFor("sendMessage").length;
+  await runtime.check();
+  await runtime.check();
+  expect(api.callsFor("sendMessage")).toHaveLength(count + 1);
+  expect(last().text).toBe("🔴 💧 Завершение замачивания просрочено на 2 часа");
+  expect(button(last())).toBe(`action:${restored.id}`);
+});
+
+it("reopens committed state even after Telegram fails to confirm and refresh", async () => {
+  const { bot, click, last, state, db } = sproutFixture();
+  await click("sprout");
+  bot.api.config.use(async (prev, method, payload, signal) => {
+    if (method === "sendMessage" && "text" in payload && String(payload.text).startsWith("✅")) {
+      throw new Error("offline");
+    }
+    return prev(method, payload, signal);
+  });
+  vi.spyOn(bot.api, "editMessageText").mockRejectedValue(new Error("offline"));
+  await click(button(last()));
+  const after = state();
+  expect(after.stage?.confirmation_message_id).toBeNull();
+  await click("sprout");
+  expect(last().text).toContain("Замачивание с 24 июля, 19:40");
+  expect(button(last())).toBe(`sprout:step:${after.action!.id}`);
+  expect(db.prepare("SELECT * FROM sprout_events").all()).toHaveLength(1);
+});
+
+it("invalidates a start button after a corrected transfer, but keeps it across stock changes", async () => {
+  const { click, state, last } = sproutFixture();
+  await click("sprout");
+  await click(button(last()));
+  const panel = () => last("editMessageText");
+  await click(button(panel()));
+  await click(button(panel()));
+  const oldStart = button(panel());
+  await click(button(last()));
+  await click(button(panel()));
+  const currentStart = button(panel());
+  const after = state();
+  expect(currentStart).not.toBe(oldStart);
+  await click(oldStart);
+  expect(state()).toEqual(after);
+  await click(button(panel(), 1));
+  await click(currentStart);
+  expect(state().stage?.kind).toBe("start");
+  await click(button(last()));
+  expect(state().action).toBeUndefined();
+  await click(button(panel()));
+  expect(state().stage?.kind).toBe("start");
 });

@@ -1,4 +1,5 @@
-import type { ActionKind } from "./scheduling.js";
+import { actionState, type ActionKind } from "./scheduling.js";
+import { drain, transfer, type SproutEvent, type SproutState } from "./sprouting.js";
 import type { CareEvent, ProcedureStatus } from "./care-service.js";
 import { getProcedure } from "./procedures.js";
 
@@ -98,7 +99,7 @@ export function formatDateTime(epochMs: number, timeZone: string): string {
   return `${datePart}, ${timePart}`;
 }
 
-function formatStateLine(status: ProcedureStatus, nowMs: number): string {
+function formatStateLine(status: Pick<ProcedureStatus, "dueAtMs" | "state">, nowMs: number): string {
   if (status.state === "normal") {
     return `🟢 Осталось ${formatDuration(status.dueAtMs - nowMs)}`;
   }
@@ -175,4 +176,42 @@ export function formatClosed(kind: ActionKind<unknown>, actor: string | null,
     `${actor} · ${formatDateTime(at, zone)}`,
     ...(cancelled ? ["↩️ Отметка отменена"] : []),
   ].join("\n");
+}
+
+export function formatSprouting(state: SproutState, now: number, zone: string) {
+  const { stock, action, available } = state;
+  const lines = ["🌱 Проращивание", available ? "✅ Готовый корм есть" : "📭 Готового корма нет"];
+  if (stock) {
+    const label = available ? "Переложили в контейнер" : "Корм закончился";
+    lines.push(`${label}: ${stock.actor_name} · ${formatDateTime(stock.performed_at_ms, zone)}`);
+  }
+  if (action) {
+    const soaking = action.kind === "drain";
+    lines.push(
+      "",
+      `${soaking ? "Замачивание" : "Проращивание"} с ${formatDateTime(action.sourceAtMs, zone)}`,
+      `${soaking ? "Завершить замачивание" : "Переложить в контейнер"} до ${formatDateTime(action.dueAtMs, zone)}`,
+      formatStateLine({ state: actionState(action, now), dueAtMs: action.dueAtMs }, now),
+    );
+  } else {
+    lines.push(available ? "Активной партии нет" : "Начните замачивание новой партии.");
+  }
+  return lines.join("\n");
+}
+
+export function formatSproutConfirmation(event: SproutEvent, zone: string) {
+  const labels = {
+    start: "🌱 Замачивание начато",
+    drain: `${drain.emoji} ${drain.completionLabel}`,
+    transfer: `${transfer.emoji} ${transfer.completionLabel}`,
+    empty: "📭 Корм закончился",
+  };
+  const lines = [
+    `✅ ${labels[event.kind]}`,
+    `${event.actor_name} · ${formatDateTime(event.performed_at_ms, zone)}`,
+  ];
+  if (event.undone_at_ms !== null) {
+    lines.push(`↩️ Отменено: ${event.actor_name} · ${formatDateTime(event.undone_at_ms, zone)}`);
+  }
+  return lines.join("\n");
 }

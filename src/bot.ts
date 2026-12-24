@@ -1,4 +1,9 @@
-import { activeById, pending } from "./scheduling.js";
+import { actionOwner, pending, type ActionKind, type Mark } from "./scheduling.js";
+import {
+  drain, emptyContainer, readSprouting, sproutKey, sproutKinds,
+  startSoaking, transfer, undoSprouting, type SproutResult, type UndoSproutResult,
+} from "./sprouting.js";
+import { createSproutPanel } from "./sprout-panel.js";
 import { createReminders } from "./reminders.js";
 import { Bot, InlineKeyboard, webhookCallback, type Context } from "grammy";
 import type { RequestHandler } from "express";
@@ -13,6 +18,7 @@ import {
   savePanelMessage,
   undoCareEvent,
   type CareEvent,
+  type RecordCareEventResult,
 } from "./care-service.js";
 import type { AppConfig } from "./config.js";
 import type { SQLiteDatabase } from "./database/sqlite.js";
@@ -21,6 +27,7 @@ import {
   formatReminder,
   formatConfirmation,
   formatDuplicateNotice,
+  formatSprouting,
   formatStatus,
   formatUndoNotice,
   formatUndoneConfirmation,
@@ -34,6 +41,8 @@ import {
 const ALLOWED_UPDATES = ["message", "callback_query"] as const;
 const COMPLETE_CALLBACK_PREFIX = "complete:";
 const UNDO_CALLBACK_PREFIX = "undo:";
+
+type BotAction = ActionKind<RecordCareEventResult | SproutResult>;
 
 export interface BotRuntime {
   check: () => Promise<void>;
@@ -50,9 +59,16 @@ export function createBotRuntime(
   now: () => number = Date.now,
 ): BotRuntime {
   initializeRoutines(database);
-  const kinds = routineKinds(database);
+  const kinds = new Map<string, BotAction>([
+    ...routineKinds(database),
+    ...sproutKinds(database),
+  ]);
+  const feedOwner = sproutKey(config.allowedChatId);
   const reminders = createReminders(database, kinds, {
     async send(action, kind, level, at) {
+      if ((action.kind === drain.kind || action.kind === transfer.kind) && action.ownerKey !== feedOwner) {
+        throw new Error("Unexpected sprouting chat");
+      }
       const message = await bot.api.sendMessage(config.allowedChatId,
         formatReminder(kind, level, at - action.dueAtMs), {
           reply_markup: new InlineKeyboard().text(kind.buttonLabel, `action:${action.id}`),
@@ -97,7 +113,7 @@ function registerHandlers(
   config: AppConfig,
   database: SQLiteDatabase,
   now: () => number,
-  kinds: ReturnType<typeof routineKinds>,
+  kinds: ReadonlyMap<string, BotAction>,
   reminders: ReturnType<typeof createReminders>,
 ): void {
   bot.use(async (context, next) => {
@@ -121,10 +137,54 @@ function registerHandlers(
     );
   });
 
-  bot.callbackQuery(/^(complete|action):/u, async (context) => {
+  const feedOwner = sproutKey(config.allowedChatId);
+  function mark(user: NonNullable<Context["from"]>): Mark {
+    return {
+      actorDisplayName: getActorDisplayName(user),
+      actorTelegramUserId: user.id,
+      actorUsername: user.username ?? null,
+      chatId: config.allowedChatId,
+      nowMs: now(),
+    };
+  }
+
+  const sproutPanel = createSproutPanel(bot, database, config, now);
+  async function finishSprouting(context: Context, result: SproutResult | UndoSproutResult) {
+    const error = result.kind === "forbidden" ? getUndoErrorMessage("forbidden")
+      : result.kind === "stale" ? "Действие больше не актуально" : undefined;
+    await context.answerCallbackQuery(error ? { show_alert: true, text: error } : {})
+      .catch(() => console.warn("Could not answer sprouting callback"));
+    if (result.kind === "forbidden") return;
+    await reminders.sync(feedOwner);
+    if ("event" in result) {
+      await sproutPanel.confirm(context, result.event)
+        .catch(() => console.warn(`Could not display sprouting confirmation ${result.event.id}`));
+    }
+    await sproutPanel.show(context, true);
+  }
+
+  bot.callbackQuery(/^sprout-undo:(\d+)$/u, async context => {
+    await reminders.streams.run(feedOwner, async () => {
+      const result = undoSprouting(database, Number(context.match[1]), mark(context.from));
+      await finishSprouting(context, result);
+    });
+  });
+
+  bot.callbackQuery(/^sprout:(start|empty):(-?\d+)$/u, async context => {
+    const id = Number(context.match[2]);
+    await reminders.streams.run(feedOwner, async () => {
+      const result = context.match[1] === "start"
+        ? startSoaking(database, id, mark(context.from))
+        : emptyContainer(database, id, mark(context.from));
+      await finishSprouting(context, result);
+    });
+  });
+
+  bot.callbackQuery(/^(complete|action|sprout:step):/u, async (context) => {
     const data = context.callbackQuery.data;
     const panel = data.startsWith(COMPLETE_CALLBACK_PREFIX);
-    const value = data.slice(data.indexOf(":") + 1);
+    const fromSproutPanel = data.startsWith("sprout:step:");
+    const value = data.slice(fromSproutPanel ? "sprout:step:".length : data.indexOf(":") + 1);
     if (panel && !isProcedureCode(value)) {
       await context.answerCallbackQuery({ show_alert: true, text: "Неизвестная процедура" });
       return;
@@ -134,15 +194,17 @@ function registerHandlers(
     });
     const id = !panel && /^\d+$/u.test(value) ? parseEventId(value) : null;
     const owner = panel && isProcedureCode(value) ? routineKey(value)
-      : id === null ? undefined : activeById(database, id)?.ownerKey;
-    if (!owner) {
+      : fromSproutPanel ? feedOwner
+      : id === null ? undefined : actionOwner(database, id);
+    if (!owner || (owner.startsWith("sprout:") && owner !== feedOwner)) {
       await stale();
       return;
     }
     await reminders.streams.run(owner, async () => {
       const action = pending(database, owner);
       if (!action || (!panel && action.id !== id)) {
-        await stale();
+        if (owner === feedOwner) await finishSprouting(context, { kind: "stale" });
+        else await stale();
         return;
       }
       const kind = kinds.get(action.kind);
@@ -151,13 +213,11 @@ function registerHandlers(
         await stale();
         return;
       }
-      const result = kind.complete(action, {
-        actorDisplayName: getActorDisplayName(context.from),
-        actorTelegramUserId: context.from.id,
-        actorUsername: context.from.username ?? null,
-        chatId: config.allowedChatId,
-        nowMs: now(),
-      });
+      const result = kind.complete(action, mark(context.from));
+      if (result.kind === "sprouted" || result.kind === "stale") {
+        await finishSprouting(context, result);
+        return;
+      }
       await context.answerCallbackQuery();
       if (result.kind === "duplicate") {
         await context.reply(
@@ -192,13 +252,19 @@ function registerHandlers(
     });
   });
 
+  bot.callbackQuery("sprout", async (context) => {
+    await context.answerCallbackQuery();
+    await reminders.streams.run(feedOwner, () => sproutPanel.show(context));
+  });
+
   bot.callbackQuery("status", async (context) => {
     await context.answerCallbackQuery();
     const statusNowMs = now();
     const statuses = getProcedureStatuses(database, statusNowMs);
-    await context.reply(
-      formatStatus(statuses, statusNowMs, config.timeZone),
-    );
+    const state = readSprouting(database, config.allowedChatId);
+    const sections = [formatStatus(statuses, statusNowMs, config.timeZone)];
+    if (state.hasHistory) sections.push(formatSprouting(state, statusNowMs, config.timeZone));
+    await context.reply(sections.join("\n\n"));
   });
 
   bot.callbackQuery(/^undo:/u, async (context) => {
@@ -269,6 +335,8 @@ function createPanelKeyboard(): InlineKeyboard {
     .text(food.buttonLabel, `${COMPLETE_CALLBACK_PREFIX}${food.code}`)
     .row()
     .text(tray.buttonLabel, `${COMPLETE_CALLBACK_PREFIX}${tray.code}`)
+    .row()
+    .text("🌱 Проращивание", "sprout")
     .row()
     .text("📋 Статус", "status");
 }
