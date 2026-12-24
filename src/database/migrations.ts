@@ -141,4 +141,42 @@ export const migrations: readonly Migration[] = [
       CREATE INDEX pending_sync ON action_notifications(action_id) WHERE sync='pending';
     `,
   },
+  {
+    version: 3,
+    name: "feed_sprouting",
+    sql: `
+      CREATE TABLE sprout_batches (
+        id INTEGER PRIMARY KEY,
+        chat_id INTEGER NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
+      ) STRICT;
+      CREATE UNIQUE INDEX one_active_batch ON sprout_batches(chat_id) WHERE active=1;
+
+      CREATE TABLE sprout_events (
+        id INTEGER PRIMARY KEY,
+        chat_id INTEGER NOT NULL,
+        batch_id INTEGER NOT NULL REFERENCES sprout_batches(id),
+        kind TEXT NOT NULL CHECK (kind IN ('start','drain','transfer','empty')),
+        performed_at_ms INTEGER NOT NULL CHECK (performed_at_ms >= 0),
+        actor_id INTEGER NOT NULL CHECK (actor_id > 0),
+        actor_name TEXT NOT NULL CHECK (length(actor_name) > 0),
+        actor_username TEXT,
+        previous_stage INTEGER REFERENCES sprout_events(id),
+        previous_stock INTEGER REFERENCES sprout_events(id),
+        confirmation_message_id INTEGER CHECK (confirmation_message_id > 0),
+        undone_at_ms INTEGER CHECK (undone_at_ms >= performed_at_ms),
+        undone_by INTEGER,
+        CHECK ((undone_at_ms IS NULL AND undone_by IS NULL) OR
+               (undone_at_ms IS NOT NULL AND undone_by IS NOT NULL AND undone_by=actor_id))
+      ) STRICT;
+      CREATE INDEX sprout_transfers ON sprout_events(chat_id, id) WHERE kind='transfer';
+
+      CREATE TABLE sprout_state (
+        chat_id INTEGER PRIMARY KEY,
+        last_batch INTEGER NOT NULL REFERENCES sprout_batches(id),
+        stage_id INTEGER REFERENCES sprout_events(id),
+        stock_id INTEGER REFERENCES sprout_events(id)
+      ) STRICT;
+    `,
+  },
 ];
