@@ -1,3 +1,7 @@
+import { initializeRoutines } from "../src/care-service.js";
+import { pending } from "../src/scheduling.js";
+import { DAY_MS } from "../src/procedures.js";
+import { migrations } from "../src/database/migrations.js";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,9 +44,11 @@ describe("openDatabase", () => {
         .all();
 
       expect(tableNames).toEqual([
+        "action_notifications",
         "app_state",
         "care_events",
         "reminders",
+        "scheduled_actions",
         "schema_migrations",
       ]);
       expect(
@@ -81,7 +87,7 @@ describe("openDatabase", () => {
           .prepare("SELECT COUNT(*) FROM schema_migrations")
           .pluck()
           .get(),
-      ).toBe(1);
+      ).toBe(2);
     } finally {
       close(secondConnection);
     }
@@ -160,11 +166,43 @@ describe("openDatabase", () => {
       .prepare(
         "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
       )
-      .run(2, "future_schema", Date.now());
+      .run(3, "future_schema", Date.now());
     newerDatabase.close();
 
     expect(() => openDatabase(databasePath)).toThrow(
       "Database schema is newer than this application",
     );
   });
+});
+
+it("upgrades v1 once without rewriting any historical rows", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "care-")), "v1.db");
+  temporaryDirectories.push(join(path, ".."));
+  const old = new Database(path);
+  old.exec(migrations[0]!.sql);
+  old.exec(`
+    CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT, applied_at_ms INTEGER);
+    INSERT INTO schema_migrations VALUES(1,'initial_schema',1);
+    INSERT INTO app_state VALUES(1,10,-100,5,1,1);
+    INSERT INTO care_events VALUES
+      (1,'water',20,42,'A',NULL,-100,2,20,NULL,NULL,NULL),
+      (2,'water',30,42,'A',NULL,-100,3,30,31,42,'A');
+    INSERT INTO reminders VALUES(1,'water','due',10,11,-100,1,20,'completed',1);
+  `);
+  const history = (db: SQLiteDatabase) => ["app_state", "care_events", "reminders"]
+    .map(table => db.prepare(`SELECT * FROM ${table}`).all());
+  const before = history(old);
+  old.close();
+  let snapshot;
+  for (let i = 0; i < 3; i++) {
+    const db = openDatabase(path);
+    initializeRoutines(db);
+    const actions = ["water", "food", "tray"].map(code => pending(db, "routine:" + code));
+    expect(actions.map(a => a?.dueAtMs)).toEqual([20 + DAY_MS, 10 + 2 * DAY_MS, 10 + DAY_MS]);
+    snapshot ??= actions;
+    expect(actions).toEqual(snapshot);
+    expect(history(db)).toEqual(before);
+    expect(db.prepare("SELECT version FROM schema_migrations ORDER BY version").pluck().all()).toEqual([1, 2]);
+    db.close();
+  }
 });

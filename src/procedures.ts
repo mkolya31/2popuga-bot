@@ -7,6 +7,8 @@ export interface ProcedureDefinition {
   code: ProcedureCode;
   completionLabel: string;
   emoji: string;
+  dueLabel: string;
+  overdueLabel: string;
   intervalMs: number;
   statusLabel: string;
 }
@@ -15,6 +17,8 @@ export const PROCEDURES: readonly ProcedureDefinition[] = [
   {
     buttonLabel: "💧 Поменяли воду",
     code: "water",
+    dueLabel: "Пора поменять воду",
+    overdueLabel: "Замена воды просрочена",
     completionLabel: "Вода заменена",
     emoji: "💧",
     intervalMs: DAY_MS,
@@ -23,6 +27,8 @@ export const PROCEDURES: readonly ProcedureDefinition[] = [
   {
     buttonLabel: "🌾 Поменяли корм",
     code: "food",
+    dueLabel: "Пора поменять корм",
+    overdueLabel: "Замена корма просрочена",
     completionLabel: "Корм заменён",
     emoji: "🌾",
     intervalMs: 2 * DAY_MS,
@@ -31,6 +37,8 @@ export const PROCEDURES: readonly ProcedureDefinition[] = [
   {
     buttonLabel: "🧽 Помыли поддон",
     code: "tray",
+    dueLabel: "Пора помыть поддон",
+    overdueLabel: "Мытьё поддона просрочено",
     completionLabel: "Поддон помыт",
     emoji: "🧽",
     intervalMs: DAY_MS,

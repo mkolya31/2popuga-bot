@@ -1,3 +1,5 @@
+import { pending } from "../src/scheduling.js";
+import { DAY_MS } from "../src/procedures.js";
 import { Bot, type Context } from "grammy";
 import request from "supertest";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -450,4 +452,162 @@ describe("Telegram bot runtime", () => {
 
     expect(response.status).toBe(200);
   });
+});
+
+function reminderFixture() {
+  const db = createDatabase();
+  const bot = createInitializedBot();
+  const api = mockTelegramApi(bot);
+  let time = NOW_MS + DAY_MS;
+  const now = () => time;
+  const runtime = createBotRuntime(config, db, bot, now);
+  const water = () => pending(db, "routine:water")!;
+  return { db, bot, api, runtime, now, water, advance: () => { time += DAY_MS; } };
+}
+
+it("rejects unknown, foreign and stale reminders including after undo", async () => {
+  const { db, bot, api, runtime, water, advance } = reminderFixture();
+  await runtime.check();
+  const data = `action:${water().id}`;
+  expect(api.callsFor("sendMessage")[0]?.payload).toMatchObject({
+    chat_id: ALLOWED_CHAT_ID, text: "🟡 💧 Пора поменять воду",
+    reply_markup: { inline_keyboard: [[{ callback_data: data }]] },
+  });
+  await bot.handleUpdate(createCallbackUpdate(data, 1, createUser(), -999));
+  await bot.handleUpdate(createCallbackUpdate("action:999", 2));
+  expect(db.prepare("SELECT * FROM care_events").all()).toHaveLength(0);
+  await bot.handleUpdate(createCallbackUpdate(data, 3));
+  expect(api.callsFor("sendMessage").at(-1)?.payload.text).toContain("Следующий срок");
+  advance();
+  const next = water();
+  await bot.handleUpdate(createCallbackUpdate(data, 4));
+  expect(water()).toEqual(next);
+  await bot.handleUpdate(createCallbackUpdate("undo:1", 5));
+  const restored = water();
+  await bot.handleUpdate(createCallbackUpdate(data, 6));
+  expect(water()).toEqual(restored);
+  expect(api.callsFor("answerCallbackQuery").filter(c =>
+    c.payload.text === "Напоминание больше не актуально")).toHaveLength(3);
+  expect(db.prepare("SELECT * FROM care_events").all()).toHaveLength(1);
+});
+
+it.each(["complete:water", "action:1"])("closes only water messages via %s", async data => {
+  const { db, bot, api, runtime, advance } = reminderFixture();
+  for (let i = 0; i < 3; i++) {
+    await runtime.check();
+    advance();
+  }
+  await bot.handleUpdate(createCallbackUpdate(data, 1));
+  const edits = api.callsFor("editMessageText");
+  expect(edits).toHaveLength(3);
+  for (const edit of edits) {
+    expect(edit.payload).toMatchObject({
+      text: expect.stringContaining("✅ 💧 Вода заменена\nМаксим · "),
+      reply_markup: { inline_keyboard: [] },
+    });
+  }
+  expect(db.prepare("SELECT DISTINCT sync FROM action_notifications WHERE action_id!=1").pluck().all())
+    .toEqual(["open"]);
+});
+
+it("recovers pending edits on restart and stops retrying inaccessible messages", async () => {
+  const { db, bot, api, runtime, now, advance, water } = reminderFixture();
+  await runtime.check();
+  advance();
+  await runtime.check();
+  vi.spyOn(bot.api, "editMessageText").mockRejectedValueOnce(new Error("offline"))
+    .mockRejectedValueOnce({ error_code: 400 });
+  await bot.handleUpdate(createCallbackUpdate("complete:water", 1));
+  expect(water().dueAtMs).toBe(now() + DAY_MS);
+  await bot.handleUpdate(createCallbackUpdate("action:1", 2));
+  expect(api.callsFor("answerCallbackQuery").at(-1)?.payload.text).toContain("не актуально");
+  const other = createInitializedBot();
+  const log = mockTelegramApi(other);
+  const restarted = createBotRuntime(config, db, other, now);
+  await restarted.check();
+  await restarted.check();
+  expect(log.callsFor("editMessageText")).toHaveLength(1);
+  await other.handleUpdate(createCallbackUpdate("undo:1", 3));
+  expect(log.callsFor("editMessageText").at(-1)?.payload.text).toContain("↩️ Отметка отменена");
+  expect(db.prepare("SELECT sync FROM action_notifications WHERE action_id=1 ORDER BY level").pluck().all())
+    .toEqual(["closed","unavailable"]);
+});
+
+it("finishes an in-flight send before closing it, without locking other owners", async () => {
+  const { db, bot, api, runtime, advance, now, water } = reminderFixture();
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  bot.api.config.use(async (prev, method, payload, signal) => {
+    if (method === "sendMessage" && "text" in payload && payload.text === "🟡 💧 Пора поменять воду") {
+      started.resolve();
+      await resume.promise;
+    }
+    return prev(method, payload, signal);
+  });
+  const checking = runtime.check();
+  await started.promise;
+  expect(db.inTransaction).toBe(false);
+  const completing = bot.handleUpdate(createCallbackUpdate("complete:water", 1));
+  await bot.handleUpdate(createCallbackUpdate("complete:food", 2));
+  expect(water().sourceKey).toBe("baseline");
+  expect(pending(db, "routine:food")?.sourceKey).toBe("1");
+  advance();
+  resume.resolve();
+  await Promise.all([checking, completing]);
+  expect(water().sourceAtMs).toBe(now());
+  expect(api.callsFor("editMessageText")).toHaveLength(1);
+});
+
+it("skips the old action when completion wins", async () => {
+  const { bot, runtime, api } = reminderFixture();
+  const started = Promise.withResolvers<void>();
+  const resume = Promise.withResolvers<void>();
+  bot.api.config.use(async (prev, method, payload, signal) => {
+    if (method === "answerCallbackQuery") {
+      started.resolve();
+      await resume.promise;
+    }
+    return prev(method, payload, signal);
+  });
+  const completing = bot.handleUpdate(createCallbackUpdate("complete:water", 1));
+  await started.promise;
+  await runtime.check();
+  resume.resolve();
+  await completing;
+  expect(api.callsFor("sendMessage").map(c => c.payload.text)).not.toContain("🟡 💧 Пора поменять воду");
+});
+
+it("restores one overdue reminder after undo and preserves its identity on restart", async () => {
+  const { bot, runtime, db, api, advance, water, now } = reminderFixture();
+  const original = water();
+  for (let day = 0; day < 4; day++) {
+    await runtime.check();
+    await runtime.check();
+    expect(water()).toEqual(original);
+    advance();
+  }
+  const waterMessages = () => api.callsFor("sendMessage")
+    .filter(c => String(c.payload.text).includes("💧"));
+  expect(waterMessages().map(c => String(c.payload.text).split(" ")[0]))
+    .toEqual(["🟡","🔴","🔴","🔴"]);
+  const old = `action:${original.id}`;
+  await bot.handleUpdate(createCallbackUpdate(old, 1));
+  expect(api.callsFor("editMessageText")).toHaveLength(4);
+  expect(water().dueAtMs).toBe(now() + DAY_MS);
+  await bot.handleUpdate(createCallbackUpdate("undo:1", 2));
+  const restored = water();
+  expect(restored.id).not.toBe(original.id);
+  expect(restored.dueAtMs).toBe(original.dueAtMs);
+  const before = waterMessages().length;
+  await runtime.check();
+  await runtime.check();
+  expect(waterMessages().slice(before).map(c => c.payload.text))
+    .toEqual(["🔴 💧 Замена воды просрочена на 4 дня"]);
+  const restarted = createInitializedBot();
+  const log = mockTelegramApi(restarted);
+  await createBotRuntime(config, db, restarted, now).check();
+  await restarted.handleUpdate(createCallbackUpdate(old, 3));
+  expect(log.callsFor("sendMessage")).toHaveLength(0);
+  expect(water()).toEqual(restored);
+  expect(db.prepare("SELECT COUNT(*) FROM care_events").pluck().get()).toBe(1);
 });

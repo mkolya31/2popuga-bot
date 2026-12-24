@@ -1,3 +1,7 @@
+import {
+  actionState, completeAction, pending, replaceAction, schedule,
+  type ActionKind, type Mark,
+} from "./scheduling.js";
 import type { SQLiteDatabase } from "./database/sqlite.js";
 import {
   DAY_MS,
@@ -38,12 +42,7 @@ export interface CareEvent {
   undoneAtMs: number | null;
 }
 
-export interface RecordCareEventInput {
-  actorDisplayName: string;
-  actorTelegramUserId: number;
-  actorUsername: string | null;
-  chatId: number;
-  nowMs: number;
+export interface RecordCareEventInput extends Mark {
   procedureCode: ProcedureCode;
 }
 
@@ -81,6 +80,51 @@ export interface ProcedureStatus {
   state: ProcedureState;
 }
 
+export function routineKey(code: ProcedureCode) {
+  return `routine:${code}`;
+}
+
+function routinePolicy(code: ProcedureCode) {
+  return { ...getProcedure(code), kind: code, overdueAfterMs: DAY_MS, repeatEveryMs: DAY_MS };
+}
+
+export function routineKinds(db: SQLiteDatabase) {
+  const kinds = new Map<string, ActionKind<RecordCareEventResult>>();
+  for (const { code } of PROCEDURES) {
+    kinds.set(code, {
+      ...routinePolicy(code),
+      complete(action, mark) {
+        if (pending(db, routineKey(code))?.id !== action.id) throw new Error("Inactive routine");
+        return recordCareEvent(db, { ...mark, procedureCode: code });
+      },
+    });
+  }
+  return kinds;
+}
+
+function routineSource(db: SQLiteDatabase, code: ProcedureCode, event: CareEvent | null) {
+  return {
+    ownerKey: routineKey(code),
+    sourceKey: event ? String(event.id) : "baseline",
+    sourceAtMs: event?.performedAtMs ?? getInitialBaselineAtMs(db),
+  };
+}
+
+function ensureRoutine(db: SQLiteDatabase, code: ProcedureCode, last: CareEvent | null) {
+  const source = routineSource(db, code, last);
+  const current = pending(db, source.ownerKey);
+  if (current?.sourceKey === source.sourceKey && current.sourceAtMs === source.sourceAtMs) {
+    return current;
+  }
+  return replaceAction(db, routinePolicy(code), source);
+}
+
+export function initializeRoutines(db: SQLiteDatabase) {
+  db.transaction(() => {
+    for (const { code } of PROCEDURES) ensureRoutine(db, code, getLatestActiveEvent(db, code));
+  })();
+}
+
 export function recordCareEvent(
   database: SQLiteDatabase,
   input: RecordCareEventInput,
@@ -98,6 +142,7 @@ export function recordCareEvent(
       };
     }
 
+    const current = ensureRoutine(database, input.procedureCode, previousEvent);
     const result = database
       .prepare(
         `
@@ -127,6 +172,9 @@ export function recordCareEvent(
     if (event === null) {
       throw new Error("Failed to read the newly-created care event");
     }
+
+    completeAction(database, current.id, String(event.id), event.actorDisplayName, event.performedAtMs);
+    schedule(database, routinePolicy(event.procedureCode), routineSource(database, event.procedureCode, event));
 
     return {
       event,
@@ -216,10 +264,10 @@ export function undoCareEvent(
     }
 
     const previousEvent = getLatestActiveEvent(database, event.procedureCode);
-    const baselineAtMs = getInitialBaselineAtMs(database);
-    const procedure = getProcedure(event.procedureCode);
-    const nextDueAtMs =
-      (previousEvent?.performedAtMs ?? baselineAtMs) + procedure.intervalMs;
+    const { dueAtMs: nextDueAtMs } = replaceAction(
+      database, routinePolicy(event.procedureCode),
+      routineSource(database, event.procedureCode, previousEvent), String(event.id),
+    );
 
     return {
       event: { ...event, undoneAtMs },
@@ -235,18 +283,11 @@ export function getProcedureStatuses(
   database: SQLiteDatabase,
   nowMs: number,
 ): ProcedureStatus[] {
-  const baselineAtMs = getInitialBaselineAtMs(database);
-
   return PROCEDURES.map((procedure) => {
     const lastEvent = getLatestActiveEvent(database, procedure.code);
-    const dueAtMs =
-      (lastEvent?.performedAtMs ?? baselineAtMs) + procedure.intervalMs;
-    const state: ProcedureState =
-      nowMs < dueAtMs
-        ? "normal"
-        : nowMs < dueAtMs + DAY_MS
-          ? "due"
-          : "overdue";
+    const action = ensureRoutine(database, procedure.code, lastEvent);
+    const { dueAtMs } = action;
+    const state = actionState(action, nowMs);
 
     return {
       dueAtMs,
@@ -281,7 +322,7 @@ export function savePanelMessage(
   }
 }
 
-function getCareEvent(
+export function getCareEvent(
   database: SQLiteDatabase,
   eventId: number,
 ): CareEvent | null {

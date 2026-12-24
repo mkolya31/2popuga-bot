@@ -96,4 +96,49 @@ export const migrations: readonly Migration[] = [
         WHERE closed_at_ms IS NULL;
     `,
   },
+  {
+    version: 2,
+    name: "care_scheduling",
+    sql: `
+      CREATE TABLE scheduled_actions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        owner_key TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        source_key TEXT NOT NULL,
+        source_at_ms INTEGER NOT NULL,
+        due_at_ms INTEGER NOT NULL CHECK (due_at_ms = source_at_ms + interval_ms),
+        interval_ms INTEGER NOT NULL CHECK (interval_ms > 0),
+        overdue_after_ms INTEGER NOT NULL CHECK (overdue_after_ms > 0),
+        repeat_every_ms INTEGER CHECK (repeat_every_ms > 0),
+        payload TEXT NOT NULL CHECK (json_valid(payload)),
+        state TEXT NOT NULL DEFAULT 'pending'
+          CHECK (state IN ('pending','completed','superseded','cancelled')),
+        completed_at_ms INTEGER,
+        completed_by TEXT,
+        completion_key TEXT,
+        restored_from INTEGER REFERENCES scheduled_actions(id),
+        CHECK (state != 'completed' OR
+          (completed_at_ms IS NOT NULL AND completed_by IS NOT NULL AND completion_key IS NOT NULL))
+      ) STRICT;
+      CREATE UNIQUE INDEX pending_owner ON scheduled_actions(owner_key) WHERE state='pending';
+      CREATE INDEX pending_deadline ON scheduled_actions(due_at_ms) WHERE state='pending';
+      CREATE INDEX completed_source ON scheduled_actions(owner_key, completion_key);
+
+      CREATE TABLE action_notifications (
+        action_id INTEGER NOT NULL REFERENCES scheduled_actions(id),
+        level TEXT NOT NULL CHECK (level IN ('due','overdue')),
+        sequence INTEGER NOT NULL CHECK (sequence > 0 AND (level='overdue' OR sequence=1)),
+        status TEXT NOT NULL CHECK (status IN ('sending','retry','blocked','sent','superseded')),
+        ready_at_ms INTEGER NOT NULL DEFAULT 0,
+        sent_at_ms INTEGER,
+        chat_id INTEGER,
+        message_id INTEGER CHECK (message_id > 0),
+        sync TEXT NOT NULL DEFAULT 'open' CHECK (sync IN ('open','pending','closed','unavailable')),
+        PRIMARY KEY(action_id, level, sequence),
+        CHECK (status != 'sent' OR
+          (sent_at_ms IS NOT NULL AND chat_id IS NOT NULL AND message_id IS NOT NULL))
+      ) STRICT;
+      CREATE INDEX pending_sync ON action_notifications(action_id) WHERE sync='pending';
+    `,
+  },
 ];
