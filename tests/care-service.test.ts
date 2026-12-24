@@ -1,6 +1,8 @@
+import { pending, actionState } from "../src/scheduling.js";
 import { describe, expect, it } from "vitest";
 
 import {
+  initializeRoutines,
   attachConfirmationMessage,
   getProcedureStatuses,
   recordCareEvent,
@@ -17,6 +19,7 @@ const BASELINE_AT_MS = Date.parse("2026-07-23T16:00:00.000Z");
 function createDatabase(): SQLiteDatabase {
   const database = openDatabase(":memory:");
   ensureAppState(database, "Europe/Moscow", BASELINE_DAY_NOW_MS);
+  initializeRoutines(database);
   return database;
 }
 
@@ -114,12 +117,14 @@ describe("care service", () => {
 
     try {
       const first = recordWater(database, firstAtMs);
+      const next = pending(database, "routine:water");
       const duplicate = recordWater(
         database,
         firstAtMs + 4 * 60_000,
         7,
         "Анна",
       );
+      expect(pending(database, "routine:water")).toEqual(next);
       const afterWindow = recordWater(
         database,
         firstAtMs + 5 * 60_000 + 1,
@@ -158,8 +163,10 @@ describe("care service", () => {
 
     try {
       const first = recordWater(database, firstAtMs);
+      const before = pending(database, "routine:water");
       const second = recordWater(database, secondAtMs, 7, "Анна");
 
+      const after = pending(database, "routine:water");
       expect(
         undoCareEvent(
           database,
@@ -179,6 +186,7 @@ describe("care service", () => {
         ).kind,
       ).toBe("forbidden");
 
+      expect(pending(database, "routine:water")).toEqual(after);
       const undone = undoCareEvent(
         database,
         second.event.id,
@@ -187,6 +195,9 @@ describe("care service", () => {
         secondAtMs + 2_000,
       );
 
+      const restored = pending(database, "routine:water");
+      expect(restored?.id).not.toBe(before?.id);
+      expect(restored?.dueAtMs).toBe(before?.dueAtMs);
       expect(undone).toMatchObject({
         event: { id: second.event.id },
         kind: "undone",
@@ -201,6 +212,7 @@ describe("care service", () => {
           secondAtMs + 3_000,
         ).kind,
       ).toBe("already_undone");
+      expect(pending(database, "routine:water")).toEqual(restored);
       expect(getProcedureStatuses(database, secondAtMs)[0]?.lastEvent?.id).toBe(
         first.event.id,
       );
@@ -257,4 +269,29 @@ describe("care service", () => {
       database.close();
     }
   });
+});
+
+it("uses the saved schedule and restores overdue baseline on undo", () => {
+  const db = createDatabase();
+  const at = BASELINE_AT_MS + 4 * DAY_MS;
+  const event = recordWater(db, at).event;
+  undoCareEvent(db, event.id, 42, "A", at);
+  const action = pending(db, "routine:water")!;
+  expect(action.dueAtMs).toBe(BASELINE_AT_MS + DAY_MS);
+  for (const t of [action.dueAtMs - 1, action.dueAtMs, action.dueAtMs + DAY_MS, at]) {
+    expect(getProcedureStatuses(db, t)[0]).toMatchObject({
+      dueAtMs: action.dueAtMs, state: actionState(action, t), lastEvent: null,
+    });
+  }
+  db.close();
+});
+
+it("rolls back both event and completion if scheduling fails", () => {
+  const db = createDatabase();
+  const before = pending(db, "routine:water");
+  db.exec("CREATE TRIGGER fail BEFORE INSERT ON scheduled_actions BEGIN SELECT RAISE(ABORT,'failed'); END");
+  expect(() => recordWater(db, BASELINE_AT_MS)).toThrow("failed");
+  expect(pending(db, "routine:water")).toEqual(before);
+  expect(db.prepare("SELECT * FROM care_events").all()).toEqual([]);
+  db.close();
 });

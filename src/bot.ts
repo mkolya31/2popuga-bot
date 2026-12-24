@@ -1,10 +1,15 @@
+import { activeById, pending } from "./scheduling.js";
+import { createReminders } from "./reminders.js";
 import { Bot, InlineKeyboard, webhookCallback, type Context } from "grammy";
 import type { RequestHandler } from "express";
 
 import {
   attachConfirmationMessage,
   getProcedureStatuses,
-  recordCareEvent,
+  getCareEvent,
+  initializeRoutines,
+  routineKey,
+  routineKinds,
   savePanelMessage,
   undoCareEvent,
   type CareEvent,
@@ -12,6 +17,8 @@ import {
 import type { AppConfig } from "./config.js";
 import type { SQLiteDatabase } from "./database/sqlite.js";
 import {
+  formatClosed,
+  formatReminder,
   formatConfirmation,
   formatDuplicateNotice,
   formatStatus,
@@ -29,6 +36,7 @@ const COMPLETE_CALLBACK_PREFIX = "complete:";
 const UNDO_CALLBACK_PREFIX = "undo:";
 
 export interface BotRuntime {
+  check: () => Promise<void>;
   initialize: () => Promise<void>;
   webhookHandler: RequestHandler;
 }
@@ -36,21 +44,43 @@ export interface BotRuntime {
 export function createBotRuntime(
   config: AppConfig,
   database: SQLiteDatabase,
-  bot: Bot<Context> = new Bot<Context>(config.botToken),
+  bot: Bot<Context> = new Bot<Context>(config.botToken, {
+    client: { timeoutSeconds: 8 },
+  }),
   now: () => number = Date.now,
 ): BotRuntime {
-  registerHandlers(bot, config, database, now);
+  initializeRoutines(database);
+  const kinds = routineKinds(database);
+  const reminders = createReminders(database, kinds, {
+    async send(action, kind, level, at) {
+      const message = await bot.api.sendMessage(config.allowedChatId,
+        formatReminder(kind, level, at - action.dueAtMs), {
+          reply_markup: new InlineKeyboard().text(kind.buttonLabel, `action:${action.id}`),
+        });
+      return { chatId: message.chat.id, messageId: message.message_id };
+    },
+    async edit(message, kind) {
+      if (message.chat_id !== config.allowedChatId) throw new Error("Unexpected chat");
+      await bot.api.editMessageText(message.chat_id, message.message_id,
+        formatClosed(kind, message.completed_by, message.completed_at_ms,
+          message.state === "cancelled", config.timeZone),
+        { reply_markup: { inline_keyboard: [] } });
+    },
+  }, now);
+  registerHandlers(bot, config, database, now, kinds, reminders);
 
   const webhookHandler = webhookCallback(bot, "express", {
     onTimeout: "throw",
     secretToken: config.webhook.secret,
-    timeoutMilliseconds: 10_000,
+    timeoutMilliseconds: Infinity,
   });
 
   return {
     webhookHandler,
+    check: reminders.check,
     async initialize(): Promise<void> {
-      await bot.init();
+      // Avoid unbounded initialization retries while shutting down.
+      if (!bot.isInited()) bot.botInfo = await bot.api.getMe();
       await bot.api.setWebhook(config.webhook.url, {
         allowed_updates: ALLOWED_UPDATES,
         drop_pending_updates: false,
@@ -67,6 +97,8 @@ function registerHandlers(
   config: AppConfig,
   database: SQLiteDatabase,
   now: () => number,
+  kinds: ReturnType<typeof routineKinds>,
+  reminders: ReturnType<typeof createReminders>,
 ): void {
   bot.use(async (context, next) => {
     if (context.chat?.id !== config.allowedChatId) {
@@ -89,61 +121,75 @@ function registerHandlers(
     );
   });
 
-  bot.callbackQuery(/^complete:/u, async (context) => {
-    const procedureCode = context.callbackQuery.data.slice(
-      COMPLETE_CALLBACK_PREFIX.length,
-    );
-
-    if (!isProcedureCode(procedureCode)) {
-      await context.answerCallbackQuery({
-        show_alert: true,
-        text: "Неизвестная процедура",
-      });
+  bot.callbackQuery(/^(complete|action):/u, async (context) => {
+    const data = context.callbackQuery.data;
+    const panel = data.startsWith(COMPLETE_CALLBACK_PREFIX);
+    const value = data.slice(data.indexOf(":") + 1);
+    if (panel && !isProcedureCode(value)) {
+      await context.answerCallbackQuery({ show_alert: true, text: "Неизвестная процедура" });
       return;
     }
-
-    await context.answerCallbackQuery();
-
-    const eventNowMs = now();
-    const actorDisplayName = getActorDisplayName(context.from);
-    const result = recordCareEvent(database, {
-      actorDisplayName,
-      actorTelegramUserId: context.from.id,
-      actorUsername: context.from.username ?? null,
-      chatId: config.allowedChatId,
-      nowMs: eventNowMs,
-      procedureCode,
+    const stale = () => context.answerCallbackQuery({
+      show_alert: true, text: "Напоминание больше не актуально",
     });
-
-    if (result.kind === "duplicate") {
-      await context.reply(
-        formatDuplicateNotice(result.event, config.timeZone),
-      );
+    const id = !panel && /^\d+$/u.test(value) ? parseEventId(value) : null;
+    const owner = panel && isProcedureCode(value) ? routineKey(value)
+      : id === null ? undefined : activeById(database, id)?.ownerKey;
+    if (!owner) {
+      await stale();
       return;
     }
+    await reminders.streams.run(owner, async () => {
+      const action = pending(database, owner);
+      if (!action || (!panel && action.id !== id)) {
+        await stale();
+        return;
+      }
+      const kind = kinds.get(action.kind);
+      if (!kind) {
+        console.error(`Unknown kind: ${action.kind}`);
+        await stale();
+        return;
+      }
+      const result = kind.complete(action, {
+        actorDisplayName: getActorDisplayName(context.from),
+        actorTelegramUserId: context.from.id,
+        actorUsername: context.from.username ?? null,
+        chatId: config.allowedChatId,
+        nowMs: now(),
+      });
+      await context.answerCallbackQuery();
+      if (result.kind === "duplicate") {
+        await context.reply(
+          formatDuplicateNotice(result.event, config.timeZone),
+        );
+        return;
+      }
 
-    const confirmationMessage = await context.reply(
-      formatConfirmation(result.event, config.timeZone),
-      {
-        reply_markup: new InlineKeyboard().text(
-          "↩️ Отменить",
-          `${UNDO_CALLBACK_PREFIX}${result.event.id}`,
-        ),
-      },
-    );
+      const confirmationMessage = await context.reply(
+        formatConfirmation(result.event, config.timeZone),
+        {
+          reply_markup: new InlineKeyboard().text(
+            "↩️ Отменить",
+            `${UNDO_CALLBACK_PREFIX}${result.event.id}`,
+          ),
+        },
+      );
 
-    attachConfirmationMessage(
-      database,
-      result.event.id,
-      confirmationMessage.message_id,
-    );
+      attachConfirmationMessage(
+        database,
+        result.event.id,
+        confirmationMessage.message_id,
+      );
 
-    if (
-      result.previousEvent !== null &&
-      result.previousEvent.confirmationMessageId !== null
-    ) {
-      await removeEventKeyboard(bot, result.previousEvent);
-    }
+      if (
+        result.previousEvent !== null &&
+        result.previousEvent.confirmationMessageId !== null
+      ) {
+        await removeEventKeyboard(bot, result.previousEvent);
+      }
+      await reminders.sync(owner);
+    });
   });
 
   bot.callbackQuery("status", async (context) => {
@@ -168,39 +214,48 @@ function registerHandlers(
       return;
     }
 
-    const actorDisplayName = getActorDisplayName(context.from);
-    const undoneAtMs = now();
-    const result = undoCareEvent(
-      database,
-      eventId,
-      context.from.id,
-      actorDisplayName,
-      undoneAtMs,
-    );
-
-    if (result.kind !== "undone") {
-      await context.answerCallbackQuery({
-        show_alert: true,
-        text: getUndoErrorMessage(result.kind),
-      });
+    const event = getCareEvent(database, eventId);
+    if (!event) {
+      await context.answerCallbackQuery({ show_alert: true, text: getUndoErrorMessage("not_found") });
       return;
     }
-
-    await context.answerCallbackQuery();
-
-    if (result.event.confirmationMessageId !== null) {
-      await editUndoneConfirmation(
-        bot,
-        result.event,
+    const owner = routineKey(event.procedureCode);
+    await reminders.streams.run(owner, async () => {
+      const actorDisplayName = getActorDisplayName(context.from);
+      const undoneAtMs = now();
+      const result = undoCareEvent(
+        database,
+        eventId,
+        context.from.id,
         actorDisplayName,
-        result.event.undoneAtMs ?? undoneAtMs,
-        config.timeZone,
+        undoneAtMs,
       );
-    }
 
-    await context.reply(
-      formatUndoNotice(result.nextDueAtMs, config.timeZone),
-    );
+      if (result.kind !== "undone") {
+        await context.answerCallbackQuery({
+          show_alert: true,
+          text: getUndoErrorMessage(result.kind),
+        });
+        return;
+      }
+
+      await context.answerCallbackQuery();
+
+      if (result.event.confirmationMessageId !== null) {
+        await editUndoneConfirmation(
+          bot,
+          result.event,
+          actorDisplayName,
+          result.event.undoneAtMs ?? undoneAtMs,
+          config.timeZone,
+        );
+      }
+
+      await context.reply(
+        formatUndoNotice(result.nextDueAtMs, config.timeZone),
+      );
+      await reminders.sync(owner);
+    });
   });
 }
 

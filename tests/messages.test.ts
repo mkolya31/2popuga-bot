@@ -1,3 +1,6 @@
+import { formatClosed, formatReminder } from "../src/messages.js";
+import { routineKinds } from "../src/care-service.js";
+import { openDatabase } from "../src/database/sqlite.js";
 import { describe, expect, it } from "vitest";
 
 import type { CareEvent, ProcedureStatus } from "../src/care-service.js";
@@ -77,4 +80,14 @@ describe("Telegram message formatting", () => {
       ),
     ).toBe("↩️ Отметка отменена\nНовый срок: 24 июля, 19:00");
   });
+});
+
+it("renders routine levels and completed messages", () => {
+  const db = openDatabase(":memory:");
+  const water = routineKinds(db).get("water")!;
+  expect(formatReminder(water, "due", 0)).toBe("🟡 💧 Пора поменять воду");
+  expect(formatReminder(water, "overdue", 27 * 3600000)).toBe("🔴 💧 Замена воды просрочена на 1 день 3 часа");
+  expect(formatClosed(water, "Максим", Date.parse("2026-07-22T16:40Z"), false, "Europe/Moscow"))
+    .toBe("✅ 💧 Вода заменена\nМаксим · 22 июля, 19:40");
+  db.close();
 });

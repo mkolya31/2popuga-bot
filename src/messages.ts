@@ -1,3 +1,4 @@
+import type { ActionKind } from "./scheduling.js";
 import type { CareEvent, ProcedureStatus } from "./care-service.js";
 import { getProcedure } from "./procedures.js";
 
@@ -158,4 +159,20 @@ function pluralize(
   }
 
   return many;
+}
+
+export function formatReminder(kind: ActionKind<unknown>, level: "due" | "overdue", lateMs: number) {
+  return level === "due"
+    ? `🟡 ${kind.emoji} ${kind.dueLabel}`
+    : `🔴 ${kind.emoji} ${kind.overdueLabel} на ${formatDuration(lateMs)}`;
+}
+
+export function formatClosed(kind: ActionKind<unknown>, actor: string | null,
+  at: number | null, cancelled: boolean, zone: string) {
+  if (at === null) return "Напоминание больше не актуально";
+  return [
+    `✅ ${kind.emoji} ${kind.completionLabel}`,
+    `${actor} · ${formatDateTime(at, zone)}`,
+    ...(cancelled ? ["↩️ Отметка отменена"] : []),
+  ].join("\n");
 }
