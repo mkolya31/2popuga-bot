@@ -52,6 +52,13 @@ export function pending(db: SQLiteDatabase, ownerKey: string): Action | undefine
   return db.prepare<[string], Action>(selectAction + " WHERE owner_key=? AND state='pending'").get(ownerKey);
 }
 
+// Closed reminders still need to route stale clicks to the correct panel.
+export function actionOwner(db: SQLiteDatabase, id: number) {
+  return db.prepare<[number], { owner: string }>(
+    "SELECT owner_key AS owner FROM scheduled_actions WHERE id=?",
+  ).get(id)?.owner;
+}
+
 export function activeById(db: SQLiteDatabase, id: number): Action | undefined {
   return db.prepare<[number], Action>(selectAction + " WHERE id=? AND state='pending'").get(id);
 }
@@ -88,14 +95,19 @@ export function completeAction(db: SQLiteDatabase, id: number, key: string, acto
   })();
 }
 
+export function removePendingAction(db: SQLiteDatabase, ownerKey: string) {
+  db.transaction(() => {
+    const current = pending(db, ownerKey);
+    if (!current) return;
+    db.prepare("UPDATE scheduled_actions SET state='superseded' WHERE id=?").run(current.id);
+    closeNotifications(db, current.id);
+  })();
+}
+
 export function replaceAction(db: SQLiteDatabase, policy: Timing & { kind: string },
   source: Source, undoKey?: string): Action {
   return db.transaction(() => {
-    const current = pending(db, source.ownerKey);
-    if (current) {
-      db.prepare("UPDATE scheduled_actions SET state='superseded' WHERE id=?").run(current.id);
-      closeNotifications(db, current.id);
-    }
+    removePendingAction(db, source.ownerKey);
     const previous = undoKey === undefined ? undefined : db.prepare(`
       UPDATE scheduled_actions SET state='cancelled'
       WHERE owner_key=? AND state='completed' AND completion_key=? RETURNING id`)

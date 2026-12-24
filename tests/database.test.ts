@@ -50,6 +50,9 @@ describe("openDatabase", () => {
         "reminders",
         "scheduled_actions",
         "schema_migrations",
+        "sprout_batches",
+        "sprout_events",
+        "sprout_state",
       ]);
       expect(
         database.prepare("SELECT version, name FROM schema_migrations").get(),
@@ -87,7 +90,7 @@ describe("openDatabase", () => {
           .prepare("SELECT COUNT(*) FROM schema_migrations")
           .pluck()
           .get(),
-      ).toBe(2);
+      ).toBe(3);
     } finally {
       close(secondConnection);
     }
@@ -166,7 +169,7 @@ describe("openDatabase", () => {
       .prepare(
         "INSERT INTO schema_migrations (version, name, applied_at_ms) VALUES (?, ?, ?)",
       )
-      .run(3, "future_schema", Date.now());
+      .run(4, "future_schema", Date.now());
     newerDatabase.close();
 
     expect(() => openDatabase(databasePath)).toThrow(
@@ -202,7 +205,39 @@ it("upgrades v1 once without rewriting any historical rows", () => {
     snapshot ??= actions;
     expect(actions).toEqual(snapshot);
     expect(history(db)).toEqual(before);
-    expect(db.prepare("SELECT version FROM schema_migrations ORDER BY version").pluck().all()).toEqual([1, 2]);
+    expect(db.prepare("SELECT version FROM schema_migrations ORDER BY version").pluck().all()).toEqual([1, 2, 3]);
+    db.close();
+  }
+});
+
+it("preserves care history and pending actions when upgrading v2", () => {
+  const path = join(mkdtempSync(join(tmpdir(), "care-")), "v2.db");
+  temporaryDirectories.push(join(path, ".."));
+  const old = new Database(path);
+  old.exec(`CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY, name TEXT, applied_at_ms INTEGER)`);
+  for (const migration of migrations.slice(0, 2)) {
+    old.exec(migration.sql);
+    old.prepare("INSERT INTO schema_migrations VALUES(?,?,1)").run(migration.version, migration.name);
+  }
+  old.exec(`
+    INSERT INTO app_state VALUES(1,10,-100,5,1,1);
+    INSERT INTO care_events VALUES(1,'food',20,42,'A',NULL,-100,2,20,NULL,NULL,NULL);
+  `);
+  initializeRoutines(old);
+  const history = (db: SQLiteDatabase) => ["app_state", "care_events", "scheduled_actions"]
+    .map(table => db.prepare(`SELECT * FROM ${table}`).all());
+  const before = history(old);
+  old.close();
+  const db = openDatabase(path);
+  try {
+    expect(history(db)).toEqual(before);
+    const start = db.prepare("INSERT INTO sprout_batches(chat_id) VALUES(?)");
+    start.run(-100);
+    expect(() => start.run(-100)).toThrow(/UNIQUE/);
+    start.run(-200);
+    db.exec("UPDATE sprout_batches SET active=0 WHERE chat_id=-100");
+    start.run(-100);
+  } finally {
     db.close();
   }
 });
