@@ -477,8 +477,51 @@ function reminderFixture() {
   const now = () => time;
   const runtime = createBotRuntime(config, db, bot, now);
   const water = () => pending(db, "routine:water")!;
-  return { db, bot, api, runtime, now, water, advance: () => { time += DAY_MS; } };
+  return {
+    db, bot, api, runtime, now, water,
+    setTime: (at: number) => { time = at; },
+    advance: () => { time += DAY_MS; },
+  };
 }
+
+it("handles status, completion and undo at night before the morning check", async () => {
+  const { db, bot, api, runtime, water, setTime } = reminderFixture();
+  await runtime.check();
+  const originalWater = water();
+  const tray = () => pending(db, "routine:tray")!;
+  const originalTray = tray();
+  setTime(Date.parse("2026-07-27T07:59:00+03:00"));
+  await bot.handleUpdate(createCallbackUpdate("status", 1));
+  expect(api.callsFor("sendMessage").at(-1)?.payload.text).toContain("Уход за попугаями — статус");
+  await bot.handleUpdate(createCallbackUpdate("complete:water", 2));
+  expect(api.callsFor("sendMessage").at(-1)?.payload.text).toContain("✅ 💧 Вода заменена");
+  expect(water().id).not.toBe(originalWater.id);
+  await bot.handleUpdate(createCallbackUpdate("complete:tray", 3));
+  const replaced = tray();
+  const edits = api.callsFor("editMessageText");
+  expect(edits).toHaveLength(2);
+  for (const edit of edits) {
+    expect(edit.payload.reply_markup).toEqual({ inline_keyboard: [] });
+  }
+  await bot.handleUpdate(createCallbackUpdate("undo:2", 4));
+  const restored = tray();
+  expect(restored.id).not.toBe(replaced.id);
+  expect(restored.id).not.toBe(originalTray.id);
+  expect(restored.dueAtMs).toBe(originalTray.dueAtMs);
+  const before = api.callsFor("sendMessage").length;
+  await runtime.check();
+  expect(api.callsFor("sendMessage")).toHaveLength(before);
+  setTime(Date.parse("2026-07-27T08:00:00+03:00"));
+  await runtime.check();
+  await runtime.check();
+  const morning = api.callsFor("sendMessage").slice(before);
+  expect(morning).toHaveLength(2);
+  expect(morning.map(call => call.payload.text)).toContain("🟡 🌾 Пора поменять корм");
+  expect(morning.find(call => String(call.payload.text).startsWith("🔴"))?.payload).toMatchObject({
+    text: expect.stringContaining("🧽 Мытьё поддона просрочено"),
+    reply_markup: { inline_keyboard: [[{ callback_data: `action:${restored.id}` }]] },
+  });
+});
 
 it("rejects unknown, foreign and stale reminders including after undo", async () => {
   const { db, bot, api, runtime, water, advance } = reminderFixture();

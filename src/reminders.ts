@@ -53,7 +53,16 @@ export function telegramFailure(error: unknown) {
 }
 
 export function createReminders(db: SQLiteDatabase, kinds: ReadonlyMap<string, ActionKind<unknown>>,
-  transport: Transport, now: () => number) {
+  transport: Transport, now: () => number, timeZone: string) {
+  const clock = new Intl.DateTimeFormat("en", {
+    timeZone, hour: "numeric", hourCycle: "h23", numberingSystem: "latn",
+  });
+
+  function canSend(at: number) {
+    const hour = Number(clock.formatToParts(at).find(part => part.type === "hour")?.value);
+    return hour >= 8 && hour < 23;
+  }
+
   // Only one runtime owns this database. Re-evaluate interrupted attempts on startup.
   db.exec("UPDATE action_notifications SET status='retry' WHERE status IN ('sending','blocked')");
 
@@ -78,12 +87,19 @@ export function createReminders(db: SQLiteDatabase, kinds: ReadonlyMap<string, A
 
   async function deliver(id: number) {
     const at = now();
+    if (!canSend(at)) return;
     const reservation = reserve(id, at);
     if (!reservation) return;
     const { action, kind, level, sequence } = reservation;
+    const sendAt = now();
+    if (!canSend(sendAt)) {
+      db.prepare(`UPDATE action_notifications SET status='retry'
+        WHERE action_id=? AND level=? AND sequence=?`).run(id, level, sequence);
+      return;
+    }
     let message;
     try {
-      message = await transport.send(action, kind, level, at);
+      message = await transport.send(action, kind, level, sendAt);
     } catch (error) {
       const { permanent, delay } = telegramFailure(error);
       db.prepare(`UPDATE action_notifications SET status=?, ready_at_ms=?

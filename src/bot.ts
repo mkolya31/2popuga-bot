@@ -85,7 +85,7 @@ export function createBotRuntime(
           message.state === "cancelled", config.timeZone),
         { reply_markup: { inline_keyboard: [] } });
     },
-  }, now);
+  }, now, config.timeZone);
   registerHandlers(bot, config, database, now, kinds, reminders);
 
   const webhookHandler = webhookCallback(bot, "express", {
