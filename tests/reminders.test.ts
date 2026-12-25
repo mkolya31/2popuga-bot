@@ -12,14 +12,30 @@ const kind = {
 const kinds = new Map([[kind.kind, kind]]);
 const source = { ownerKey: "a", sourceKey: "start", sourceAtMs: 0 };
 const success = { chatId: -1, messageId: 1 };
-function fixture() {
+function fixture(repeatEveryMs = kind.repeatEveryMs) {
   const db = openDatabase(":memory:");
-  const action = schedule(db, kind, source);
+  const action = schedule(db, { ...kind, repeatEveryMs }, source);
   const send = vi.fn<Transport["send"]>().mockResolvedValue(success);
   let time = action.dueAtMs;
-  const start = () => createReminders(db, kinds, { send, edit: vi.fn() }, () => time);
+  const start = (timeZone = "UTC") =>
+    createReminders(db, kinds, { send, edit: vi.fn() }, () => time, timeZone);
   return { db, action, start, send, set: (t: number) => { time = t; } };
 }
+
+it.each([
+  ["07:59", "UTC", 0],
+  ["08:00", "UTC", 1],
+  ["22:59", "UTC", 1],
+  ["23:00", "UTC", 0],
+  ["00:00", "UTC", 0],
+  ["22:59", "Europe/Moscow", 0],
+] as const)("checks %s UTC in %s", async (utc, zone, count) => {
+  const { db, start, send, set } = fixture();
+  set(Date.parse(`1970-01-02T${utc}:00Z`));
+  await start(zone).check();
+  expect(send).toHaveBeenCalledTimes(count);
+  db.close();
+});
 
 it("selects only the current level with independent policies", () => {
   const { db, action } = fixture();
@@ -53,12 +69,114 @@ it("deduplicates on restart and repeats from success without moving the deadline
   db.close();
 });
 
+it("checks the clock after waiting in the owner stream at 23:00", async () => {
+  const { db, start, send, set } = fixture();
+  const runtime = start();
+  set(23 * hour - 60000);
+  const gate = Promise.withResolvers<void>();
+  const busy = runtime.streams.run("a", () => gate.promise);
+  const checking = runtime.check();
+  set(23 * hour);
+  gate.resolve();
+  await Promise.all([busy, checking]);
+  expect(send).not.toHaveBeenCalled();
+  expect(db.prepare("SELECT * FROM action_notifications").all()).toEqual([]);
+  set(32 * hour);
+  await runtime.check();
+  await runtime.check();
+  expect(send).toHaveBeenCalledTimes(1);
+  db.close();
+});
+
+it("releases a reservation that crosses 23:00 and reuses its sequence", async () => {
+  const { db, send } = fixture();
+  const sending = db.prepare("SELECT 1 FROM action_notifications WHERE status='sending'");
+  let time = 23 * hour - 60000;
+  const runtime = createReminders(db, kinds, { send, edit: vi.fn() }, () => {
+    if (sending.get()) time = Math.max(time, 23 * hour);
+    return time;
+  }, "UTC");
+  await runtime.check();
+  expect(send).not.toHaveBeenCalled();
+  const attempts = db.prepare("SELECT status, sequence, sent_at_ms FROM action_notifications");
+  expect(attempts.all()).toEqual([{ status: "retry", sequence: 1, sent_at_ms: null }]);
+  time = 32 * hour;
+  await runtime.check();
+  await runtime.check();
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(attempts.all()).toEqual([{ status: "sent", sequence: 1, sent_at_ms: time }]);
+  db.close();
+});
+
+it("reevaluates independent actions after a night restart", async () => {
+  const { db, start, send, set, action } = fixture(24 * hour);
+  const red = schedule(db, kind, { ...source, ownerKey: "b", sourceAtMs: 11 * hour });
+  const yellow = schedule(db, kind, { ...source, ownerKey: "c", sourceAtMs: 19 * hour });
+  set(22 * hour);
+  const runtime = start();
+  await runtime.check();
+  expect(send).toHaveBeenCalledWith(action, kind, "overdue", 22 * hour);
+  set(23 * hour);
+  await runtime.check();
+  set(26 * hour);
+  const restarted = start();
+  await restarted.check();
+  set(32 * hour - 1);
+  await restarted.check();
+  expect(send).toHaveBeenCalledTimes(1);
+  set(32 * hour);
+  await restarted.check();
+  expect(send).toHaveBeenCalledWith(red, kind, "overdue", 32 * hour);
+  expect(send).toHaveBeenCalledWith(yellow, kind, "due", 32 * hour);
+  await restarted.check();
+  await start().check();
+  expect(send).toHaveBeenCalledTimes(3);
+  db.close();
+});
+
+it("coalesces overnight repeats and counts from morning success", async () => {
+  const { db, start, send, set } = fixture();
+  const runtime = start();
+  for (const at of [22, 25, 28, 31]) {
+    set(at * hour);
+    await runtime.check();
+  }
+  expect(send).toHaveBeenCalledTimes(1);
+  set(32 * hour);
+  send.mockImplementationOnce(async () => { set(32 * hour + 60000); return success; });
+  await runtime.check();
+  set(35 * hour);
+  await runtime.check();
+  expect(send).toHaveBeenCalledTimes(2);
+  set(35 * hour + 60000);
+  await runtime.check();
+  expect(send.mock.calls.map(call => call[2])).toEqual(["overdue", "overdue", "overdue"]);
+  db.close();
+});
+
+it("respects retry_after overnight until 08:05", async () => {
+  const { db, start, send, set } = fixture();
+  set(23 * hour - 60000);
+  send.mockRejectedValueOnce({ parameters: { retry_after: (9 * 60 + 6) * 60 } });
+  await start().check();
+  set(32 * hour);
+  const runtime = start();
+  await runtime.check();
+  set(32 * hour + 5 * 60000 - 1);
+  await runtime.check();
+  expect(send).toHaveBeenCalledTimes(1);
+  set(32 * hour + 5 * 60000);
+  await runtime.check();
+  expect(send).toHaveBeenCalledTimes(2);
+  db.close();
+});
+
 it("coalesces a week offline independently for each owner", async () => {
   const { db, start, send, set } = fixture();
   for (const ownerKey of ["b", "c"]) schedule(db, kind, { ...source, ownerKey });
-  set(168 * hour);
+  set((7 * 24 + 12) * hour);
   await start().check();
-  set(169 * hour);
+  set((7 * 24 + 13) * hour);
   await start().check();
   expect(send.mock.calls.map(c => c[2])).toEqual(["overdue","overdue","overdue"]);
   db.close();
@@ -122,7 +240,7 @@ it("supports two independent two-stage instances using actual marks", async () =
     },
   };
   const registry = new Map([[soak.kind, soak], [transfer.kind, transfer]]);
-  const runtime = createReminders(db, registry, { send, edit: vi.fn() }, () => time);
+  const runtime = createReminders(db, registry, { send, edit: vi.fn() }, () => time, "UTC");
   const first = schedule(db, soak, { ...source, sourceAtMs: time });
   const second = schedule(db, soak, { ...source, sourceAtMs: time, ownerKey: "b" });
   await runtime.check();

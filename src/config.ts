@@ -1,3 +1,7 @@
+import { PROCEDURES, DAY_MS, type ProcedureCode } from "./procedures.js";
+import type { Timing } from "./scheduling.js";
+import { defaultSproutTiming, type SproutTimings } from "./sprouting.js";
+
 const DEFAULT_PORT = 3000;
 const DEFAULT_TIME_ZONE = "Europe/Moscow";
 const DEFAULT_WEBHOOK_PATH = "/telegram/webhook";
@@ -7,6 +11,8 @@ const MINIMUM_WEBHOOK_SECRET_LENGTH = 32;
 type Environment = Record<string, string | undefined>;
 
 export interface AppConfig {
+  sproutTimings: SproutTimings;
+  routineTimings: Partial<Record<ProcedureCode, Timing>>;
   allowedChatId: number;
   botToken: string;
   databasePath: string;
@@ -30,6 +36,33 @@ export class ConfigError extends Error {
 
 export function loadConfig(environment: Environment = process.env): AppConfig {
   const problems: string[] = [];
+  const routineTimings: AppConfig["routineTimings"] = {};
+  for (const { code, intervalMs } of PROCEDURES) {
+    routineTimings[code] = readTiming(code.toUpperCase(), { intervalMs, overdueAfterMs: DAY_MS, repeatEveryMs: DAY_MS });
+  }
+  const sproutTimings = {
+    drain: readTiming("SPROUT_DRAIN", defaultSproutTiming),
+    transfer: readTiming("SPROUT_TRANSFER", defaultSproutTiming),
+  };
+
+  function readTiming(prefix: string, defaults: typeof defaultSproutTiming): Timing {
+    const repeat = `${prefix}_REPEAT_EVERY_HOURS`;
+    return {
+      intervalMs: hours(`${prefix}_INTERVAL_HOURS`, defaults.intervalMs),
+      overdueAfterMs: hours(`${prefix}_OVERDUE_AFTER_HOURS`, defaults.overdueAfterMs),
+      repeatEveryMs: environment[repeat]?.trim() === "off" ? null : hours(repeat, defaults.repeatEveryMs),
+    };
+  }
+
+  function hours(name: string, fallback: number) {
+    const value = environment[name]?.trim();
+    if (!value) return fallback;
+    const ms = Number(value) * 3_600_000;
+    if (!/^\d+$/.test(value) || ms <= 0 || !Number.isFinite(new Date(Date.now() + ms).getTime())) {
+      problems.push(`${name} must be a positive whole number of hours`);
+    }
+    return ms;
+  }
 
   const botToken = readRequired(environment, "BOT_TOKEN", problems);
   const allowedChatId = parseChatId(environment.ALLOWED_CHAT_ID, problems);
@@ -46,6 +79,8 @@ export function loadConfig(environment: Environment = process.env): AppConfig {
   }
 
   return {
+    routineTimings,
+    sproutTimings,
     allowedChatId,
     botToken,
     databasePath,

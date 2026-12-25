@@ -5,16 +5,18 @@ import { getProcedure } from "./procedures.js";
 
 export const PANEL_TEXT = "🐦 Уход за попугаями";
 
-export function formatConfirmation(
-  event: CareEvent,
-  timeZone: string,
-): string {
+function completionLines(event: CareEvent, timeZone: string) {
   const procedure = getProcedure(event.procedureCode);
-  const nextDueAtMs = event.performedAtMs + procedure.intervalMs;
 
   return [
     `✅ ${procedure.emoji} ${procedure.completionLabel}`,
     `${event.actorDisplayName} · ${formatDateTime(event.performedAtMs, timeZone)}`,
+  ];
+}
+
+export function formatConfirmation(event: CareEvent, timeZone: string, nextDueAtMs: number): string {
+  return [
+    ...completionLines(event, timeZone),
     `Следующий срок: ${formatDateTime(nextDueAtMs, timeZone)}`,
   ].join("\n");
 }
@@ -38,7 +40,7 @@ export function formatUndoneConfirmation(
   timeZone: string,
 ): string {
   return [
-    formatConfirmation(event, timeZone),
+    ...completionLines(event, timeZone),
     "",
     `↩️ Отменено: ${actorDisplayName} · ${formatDateTime(undoneAtMs, timeZone)}`,
   ].join("\n");

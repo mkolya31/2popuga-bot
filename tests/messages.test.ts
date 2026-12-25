@@ -27,7 +27,7 @@ const event: CareEvent = {
 
 describe("Telegram message formatting", () => {
   it("formats completion and duplicate notices in Moscow time", () => {
-    expect(formatConfirmation(event, "Europe/Moscow")).toBe(
+    expect(formatConfirmation(event, "Europe/Moscow", event.performedAtMs + DAY_MS)).toBe(
       [
         "✅ 💧 Вода заменена",
         "Максим · 22 июля, 19:40",
