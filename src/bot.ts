@@ -1,6 +1,6 @@
 import { actionOwner, pending, type ActionKind, type Mark } from "./scheduling.js";
 import {
-  drain, emptyContainer, readSprouting, sproutKey, sproutKinds,
+  drain, emptyContainer, initializeSprouting, readSprouting, sproutKey, sproutKinds,
   startSoaking, transfer, undoSprouting, type SproutResult, type UndoSproutResult,
 } from "./sprouting.js";
 import { createSproutPanel } from "./sprout-panel.js";
@@ -58,10 +58,13 @@ export function createBotRuntime(
   }),
   now: () => number = Date.now,
 ): BotRuntime {
-  initializeRoutines(database);
+  database.transaction(() => {
+    initializeRoutines(database, config.routineTimings);
+    initializeSprouting(database, config.allowedChatId, config.sproutTimings);
+  })();
   const kinds = new Map<string, BotAction>([
     ...routineKinds(database),
-    ...sproutKinds(database),
+    ...sproutKinds(database, config.sproutTimings),
   ]);
   const feedOwner = sproutKey(config.allowedChatId);
   const reminders = createReminders(database, kinds, {
@@ -165,7 +168,7 @@ function registerHandlers(
 
   bot.callbackQuery(/^sprout-undo:(\d+)$/u, async context => {
     await reminders.streams.run(feedOwner, async () => {
-      const result = undoSprouting(database, Number(context.match[1]), mark(context.from));
+      const result = undoSprouting(database, Number(context.match[1]), mark(context.from), config.sproutTimings);
       await finishSprouting(context, result);
     });
   });
@@ -174,7 +177,7 @@ function registerHandlers(
     const id = Number(context.match[2]);
     await reminders.streams.run(feedOwner, async () => {
       const result = context.match[1] === "start"
-        ? startSoaking(database, id, mark(context.from))
+        ? startSoaking(database, id, mark(context.from), config.sproutTimings)
         : emptyContainer(database, id, mark(context.from));
       await finishSprouting(context, result);
     });
@@ -227,7 +230,7 @@ function registerHandlers(
       }
 
       const confirmationMessage = await context.reply(
-        formatConfirmation(result.event, config.timeZone),
+          formatConfirmation(result.event, config.timeZone, result.nextDueAtMs),
         {
           reply_markup: new InlineKeyboard().text(
             "↩️ Отменить",

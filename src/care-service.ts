@@ -1,6 +1,6 @@
 import {
   actionState, completeAction, pending, replaceAction, schedule,
-  type ActionKind, type Mark,
+  type ActionKind, type Mark, type Timing, applyTiming,
 } from "./scheduling.js";
 import type { SQLiteDatabase } from "./database/sqlite.js";
 import {
@@ -54,6 +54,7 @@ export type RecordCareEventResult =
   | {
       event: CareEvent;
       kind: "created";
+      nextDueAtMs: number;
       previousEvent: CareEvent | null;
     };
 
@@ -91,8 +92,9 @@ function routinePolicy(code: ProcedureCode) {
 export function routineKinds(db: SQLiteDatabase) {
   const kinds = new Map<string, ActionKind<RecordCareEventResult>>();
   for (const { code } of PROCEDURES) {
+    const { intervalMs, overdueAfterMs, repeatEveryMs } = pending(db, routineKey(code)) ?? routinePolicy(code);
     kinds.set(code, {
-      ...routinePolicy(code),
+      ...getProcedure(code), kind: code, intervalMs, overdueAfterMs, repeatEveryMs,
       complete(action, mark) {
         if (pending(db, routineKey(code))?.id !== action.id) throw new Error("Inactive routine");
         return recordCareEvent(db, { ...mark, procedureCode: code });
@@ -110,18 +112,21 @@ function routineSource(db: SQLiteDatabase, code: ProcedureCode, event: CareEvent
   };
 }
 
-function ensureRoutine(db: SQLiteDatabase, code: ProcedureCode, last: CareEvent | null) {
+function ensureRoutine(db: SQLiteDatabase, code: ProcedureCode, last: CareEvent | null, timing?: Timing) {
   const source = routineSource(db, code, last);
   const current = pending(db, source.ownerKey);
+  const policy = timing ?? current ?? routinePolicy(code);
   if (current?.sourceKey === source.sourceKey && current.sourceAtMs === source.sourceAtMs) {
-    return current;
+    return applyTiming(db, current, policy);
   }
-  return replaceAction(db, routinePolicy(code), source);
+  return replaceAction(db, { ...policy, kind: code }, source);
 }
 
-export function initializeRoutines(db: SQLiteDatabase) {
+export function initializeRoutines(db: SQLiteDatabase, timings: Partial<Record<ProcedureCode, Timing>> = {}) {
   db.transaction(() => {
-    for (const { code } of PROCEDURES) ensureRoutine(db, code, getLatestActiveEvent(db, code));
+    for (const { code } of PROCEDURES) {
+      ensureRoutine(db, code, getLatestActiveEvent(db, code), timings[code] ?? routinePolicy(code));
+    }
   })();
 }
 
@@ -174,11 +179,12 @@ export function recordCareEvent(
     }
 
     completeAction(database, current.id, String(event.id), event.actorDisplayName, event.performedAtMs);
-    schedule(database, routinePolicy(event.procedureCode), routineSource(database, event.procedureCode, event));
+    const next = schedule(database, current, routineSource(database, event.procedureCode, event));
 
     return {
       event,
       kind: "created",
+      nextDueAtMs: next.dueAtMs,
       previousEvent,
     };
   });
@@ -265,7 +271,7 @@ export function undoCareEvent(
 
     const previousEvent = getLatestActiveEvent(database, event.procedureCode);
     const { dueAtMs: nextDueAtMs } = replaceAction(
-      database, routinePolicy(event.procedureCode),
+      database, pending(database, routineKey(event.procedureCode)) ?? routinePolicy(event.procedureCode),
       routineSource(database, event.procedureCode, previousEvent), String(event.id),
     );
 

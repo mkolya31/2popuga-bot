@@ -1,4 +1,4 @@
-import { completeSprouting, emptyContainer, readSprouting, startSoaking } from "../src/sprouting.js";
+import { completeSprouting, defaultSproutTiming, emptyContainer, readSprouting, startSoaking } from "../src/sprouting.js";
 import { pending } from "../src/scheduling.js";
 import { DAY_MS } from "../src/procedures.js";
 import { Bot, type Context } from "grammy";
@@ -16,6 +16,8 @@ const ALLOWED_CHAT_ID = -1_001_234_567_890;
 const NOW_MS = Date.parse("2026-07-24T16:40:00.000Z");
 
 const config: AppConfig = {
+  routineTimings: {},
+  sproutTimings: { drain: defaultSproutTiming, transfer: defaultSproutTiming },
   allowedChatId: ALLOWED_CHAT_ID,
   botToken: "123456:test-token",
   databasePath: ":memory:",
@@ -31,6 +33,17 @@ const config: AppConfig = {
 };
 
 const openDatabases: SQLiteDatabase[] = [];
+
+it("confirms the deadline stored with a custom water interval", async () => {
+  const database = createDatabase();
+  const bot = createInitializedBot();
+  const api = mockTelegramApi(bot);
+  const water = { intervalMs: DAY_MS / 2, overdueAfterMs: DAY_MS, repeatEveryMs: null };
+  createBotRuntime({ ...config, routineTimings: { water } }, database, bot, () => NOW_MS);
+  await bot.handleUpdate(createCallbackUpdate("complete:water", 30));
+  expect(api.callsFor("sendMessage").at(-1)?.payload.text).toContain("Следующий срок: 25 июля, 07:40");
+  expect(pending(database, "routine:water")).toMatchObject({ ...water, dueAtMs: NOW_MS + DAY_MS / 2 });
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -615,12 +628,12 @@ it("restores one overdue reminder after undo and preserves its identity on resta
 });
 
 const hour = DAY_MS / 24;
-function sproutFixture() {
+function sproutFixture(sproutTimings = config.sproutTimings) {
   const db = createDatabase();
   const bot = createInitializedBot();
   const api = mockTelegramApi(bot);
   let time = NOW_MS;
-  const runtime = createBotRuntime(config, db, bot, () => time);
+  const runtime = createBotRuntime({ ...config, sproutTimings }, db, bot, () => time);
   let update = 100;
   const click = (data: string, user = createUser(), chat = ALLOWED_CHAT_ID) =>
     bot.handleUpdate(createCallbackUpdate(data, ++update, user, chat));
@@ -628,6 +641,24 @@ function sproutFixture() {
   const last = (method = "sendMessage") => api.callsFor(method).at(-1)!.payload;
   return { db, bot, api, runtime, click, state, last, setHours: (h: number) => { time = NOW_MS + h * hour; } };
 }
+
+it("uses independent sprout timings for both transitions and undo", async () => {
+  const drain = { intervalMs: 6 * hour, overdueAfterMs: hour, repeatEveryMs: null };
+  const transfer = { intervalMs: 18 * hour, overdueAfterMs: 3 * hour, repeatEveryMs: 4 * hour };
+  const { click, state, setHours } = sproutFixture({ drain, transfer });
+  await click("sprout:start:0");
+  expect(state().action).toMatchObject({ ...drain, dueAtMs: NOW_MS + 6 * hour });
+  setHours(7);
+  await click(`sprout:step:${state().action!.id}`);
+  expect(state().action).toMatchObject({ ...transfer, dueAtMs: NOW_MS + 25 * hour });
+  await click(`sprout-undo:${state().stage!.id}`);
+  expect(state().action).toMatchObject({ ...drain, dueAtMs: NOW_MS + 6 * hour });
+  await click(`sprout:step:${state().action!.id}`);
+  await click(`sprout:step:${state().action!.id}`);
+  expect(state().available).toBe(true);
+  await click(`sprout-undo:${state().stage!.id}`);
+  expect(state().action).toMatchObject({ ...transfer, dueAtMs: NOW_MS + 25 * hour });
+});
 
 it("shares stock and stage text between status and a separate panel, with only valid actions", async () => {
   const { db, state, last, click, setHours } = sproutFixture();
