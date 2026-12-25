@@ -1,7 +1,7 @@
 import type { SQLiteDatabase } from "./database/sqlite.js";
 import {
   completeAction, pending, removePendingAction, replaceAction, schedule,
-  type Action, type ActionKind, type Mark,
+  applyTiming, type Action, type ActionKind, type Mark, type Timing,
 } from "./scheduling.js";
 
 export interface SproutEvent {
@@ -53,10 +53,11 @@ export function readSprouting(db: SQLiteDatabase, chatId: number) {
 export type SproutState = ReturnType<typeof readSprouting>;
 
 const hour = 3_600_000;
-const timing = { intervalMs: 12 * hour, overdueAfterMs: 2 * hour, repeatEveryMs: 2 * hour };
+export const defaultSproutTiming = { intervalMs: 12 * hour, overdueAfterMs: 2 * hour, repeatEveryMs: 2 * hour };
+export type SproutTimings = Record<"drain" | "transfer", Timing>;
 
 export const drain = {
-  ...timing, kind: "drain", emoji: "💧",
+  ...defaultSproutTiming, kind: "drain", emoji: "💧",
   buttonLabel: "💧 Завершить замачивание",
   dueLabel: "Пора завершить замачивание",
   overdueLabel: "Завершение замачивания просрочено",
@@ -64,17 +65,28 @@ export const drain = {
 } as const;
 
 export const transfer = {
-  ...timing, kind: "transfer", emoji: "📦",
+  ...defaultSproutTiming, kind: "transfer", emoji: "📦",
   buttonLabel: "📦 Переложить в контейнер",
   dueLabel: "Пора переложить корм в контейнер",
   overdueLabel: "Перекладывание в контейнер просрочено",
   completionLabel: "Корм переложен в контейнер",
 } as const;
 
-export function sproutKinds(db: SQLiteDatabase) {
-  const complete = (action: Action, mark: Mark) => completeSprouting(db, action, mark);
+const defaults = { drain, transfer };
+
+export function initializeSprouting(db: SQLiteDatabase, chatId: number, timings: SproutTimings) {
+  const action = pending(db, sproutKey(chatId));
+  if (action && (action.kind === "drain" || action.kind === "transfer")) {
+    applyTiming(db, action, timings[action.kind]);
+  }
+}
+
+export function sproutKinds(db: SQLiteDatabase, timings: SproutTimings = defaults) {
+  const complete = (action: Action, mark: Mark) => completeSprouting(db, action, mark, timings);
   const kinds = new Map<string, ActionKind<SproutResult>>();
-  for (const policy of [drain, transfer]) kinds.set(policy.kind, { ...policy, complete });
+  for (const policy of [drain, transfer]) {
+    kinds.set(policy.kind, { ...policy, ...timings[policy.kind], complete });
+  }
   return kinds;
 }
 
@@ -98,7 +110,7 @@ function source(event: SproutEvent) {
   };
 }
 
-export function startSoaking(db: SQLiteDatabase, version: number, mark: Mark): SproutResult {
+export function startSoaking(db: SQLiteDatabase, version: number, mark: Mark, timings: SproutTimings = defaults): SproutResult {
   return db.transaction((): SproutResult => {
     const state = readSprouting(db, mark.chatId);
     if (state.startVersion !== version || state.action) return { kind: "stale" };
@@ -107,12 +119,12 @@ export function startSoaking(db: SQLiteDatabase, version: number, mark: Mark): S
     db.prepare(`INSERT INTO sprout_state(chat_id,last_batch,stage_id) VALUES(?,?,?)
       ON CONFLICT(chat_id) DO UPDATE SET last_batch=excluded.last_batch, stage_id=excluded.stage_id`)
       .run(mark.chatId, event.batch_id, event.id);
-    schedule(db, drain, source(event));
+    schedule(db, { ...drain, ...timings.drain }, source(event));
     return { kind: "sprouted", event };
   }).immediate();
 }
 
-export function completeSprouting(db: SQLiteDatabase, action: Action, mark: Mark): SproutResult {
+export function completeSprouting(db: SQLiteDatabase, action: Action, mark: Mark, timings: SproutTimings = defaults): SproutResult {
   return db.transaction((): SproutResult => {
     const state = readSprouting(db, mark.chatId);
     const { stage, lastBatch, action: current } = state;
@@ -125,7 +137,7 @@ export function completeSprouting(db: SQLiteDatabase, action: Action, mark: Mark
     completeAction(db, current.id, String(event.id), mark.actorDisplayName, mark.nowMs);
     if (current.kind === drain.kind) {
       db.prepare("UPDATE sprout_state SET stage_id=? WHERE chat_id=?").run(event.id, mark.chatId);
-      schedule(db, transfer, source(event));
+      schedule(db, { ...transfer, ...timings.transfer }, source(event));
     } else {
       db.prepare("UPDATE sprout_batches SET active=0 WHERE id=?").run(lastBatch);
       db.prepare("UPDATE sprout_state SET stage_id=?, stock_id=? WHERE chat_id=?")
@@ -149,7 +161,7 @@ export type UndoSproutResult =
   | { kind: "undone"; event: SproutEvent }
   | { kind: "forbidden" | "stale" };
 
-export function undoSprouting(db: SQLiteDatabase, id: number, mark: Mark): UndoSproutResult {
+export function undoSprouting(db: SQLiteDatabase, id: number, mark: Mark, timings: SproutTimings = defaults): UndoSproutResult {
   return db.transaction((): UndoSproutResult => {
     const event = eventById(db, mark.chatId, id);
     if (!event || event.undone_at_ms !== null) return { kind: "stale" };
@@ -180,7 +192,7 @@ export function undoSprouting(db: SQLiteDatabase, id: number, mark: Mark): UndoS
           .run(event.previous_stock, mark.chatId, id);
       }
       db.prepare("UPDATE sprout_state SET stage_id=? WHERE chat_id=?").run(previous.id, mark.chatId);
-      replaceAction(db, event.kind === "drain" ? drain : transfer, source(previous), String(id));
+      replaceAction(db, { ...timings[event.kind], kind: event.kind }, source(previous), String(id));
     }
 
     db.prepare("UPDATE sprout_events SET undone_at_ms=?, undone_by=? WHERE id=?")

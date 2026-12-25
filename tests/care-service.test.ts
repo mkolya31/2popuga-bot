@@ -40,6 +40,32 @@ function recordWater(
 }
 
 describe("care service", () => {
+  it("reschedules from the last mark, keeps repeat history and uses new timing on undo", () => {
+    const db = createDatabase();
+    try {
+      const at = BASELINE_AT_MS + DAY_MS;
+      const { event } = recordWater(db, at);
+      const food = pending(db, "routine:food");
+      const water = { intervalMs: DAY_MS / 2, overdueAfterMs: DAY_MS / 4, repeatEveryMs: null };
+      initializeRoutines(db, { water });
+      const action = pending(db, "routine:water")!;
+      expect(action).toMatchObject({ ...water, dueAtMs: at + DAY_MS / 2 });
+      expect(getProcedureStatuses(db, at + 3 * DAY_MS / 4)[0]?.state).toBe("overdue");
+      expect(pending(db, "routine:food")).toEqual(food);
+      initializeRoutines(db, { water });
+      expect(pending(db, "routine:water")).toEqual(action);
+      initializeRoutines(db, { water: { ...water, repeatEveryMs: DAY_MS } });
+      expect(pending(db, "routine:water")).toEqual({ ...action, repeatEveryMs: DAY_MS });
+      expect(undoCareEvent(db, event.id, 42, "A", at)).toMatchObject({
+        kind: "undone", nextDueAtMs: BASELINE_AT_MS + DAY_MS / 2,
+      });
+      initializeRoutines(db);
+      expect(pending(db, "routine:water")?.dueAtMs).toBe(BASELINE_AT_MS + DAY_MS);
+    } finally {
+      db.close();
+    }
+  });
+
   it("calculates initial deadlines and state transitions from the saved baseline", () => {
     const database = createDatabase();
 

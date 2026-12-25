@@ -15,10 +15,54 @@ const validEnvironment = {
 };
 
 describe("loadConfig", () => {
+  it("parses both sprouting stages separately and rejects invalid overrides", () => {
+    const { sproutTimings } = loadConfig({
+      ...validEnvironment,
+      SPROUT_DRAIN_INTERVAL_HOURS: "8",
+      SPROUT_DRAIN_REPEAT_EVERY_HOURS: "off",
+      SPROUT_TRANSFER_INTERVAL_HOURS: "16",
+      SPROUT_TRANSFER_OVERDUE_AFTER_HOURS: "4",
+    });
+    expect(sproutTimings).toEqual({
+      drain: { intervalMs: 28_800_000, overdueAfterMs: 7_200_000, repeatEveryMs: null },
+      transfer: { intervalMs: 57_600_000, overdueAfterMs: 14_400_000, repeatEveryMs: 7_200_000 },
+    });
+    expect(() => loadConfig({ ...validEnvironment, SPROUT_TRANSFER_REPEAT_EVERY_HOURS: "0" }))
+      .toThrow("SPROUT_TRANSFER_REPEAT_EVERY_HOURS");
+  });
+
+  it("reads independent hours and allows disabling repeats", () => {
+    const { routineTimings } = loadConfig({
+      ...validEnvironment,
+      WATER_INTERVAL_HOURS: "12",
+      WATER_OVERDUE_AFTER_HOURS: "2",
+      WATER_REPEAT_EVERY_HOURS: "off",
+      FOOD_REPEAT_EVERY_HOURS: "3",
+    });
+    expect(routineTimings.water).toEqual({
+      intervalMs: 43_200_000, overdueAfterMs: 7_200_000, repeatEveryMs: null,
+    });
+    expect(routineTimings.food?.repeatEveryMs).toBe(10_800_000);
+  });
+
+  it.each(["0", "-1", "0.5", "off", "1e4", "999999999999"])("rejects invalid interval %s", value => {
+    expect(() => loadConfig({ ...validEnvironment, TRAY_INTERVAL_HOURS: value }))
+      .toThrow("TRAY_INTERVAL_HOURS");
+  });
+
   it("loads and normalizes a valid configuration", () => {
     const config = loadConfig(validEnvironment);
 
     expect(config).toEqual({
+      sproutTimings: {
+        drain: { intervalMs: 43_200_000, overdueAfterMs: 7_200_000, repeatEveryMs: 7_200_000 },
+        transfer: { intervalMs: 43_200_000, overdueAfterMs: 7_200_000, repeatEveryMs: 7_200_000 },
+      },
+      routineTimings: {
+        water: { intervalMs: 86400000, overdueAfterMs: 86400000, repeatEveryMs: 86400000 },
+        food: { intervalMs: 172800000, overdueAfterMs: 86400000, repeatEveryMs: 86400000 },
+        tray: { intervalMs: 86400000, overdueAfterMs: 86400000, repeatEveryMs: 86400000 },
+      },
       allowedChatId: -1_001_234_567_890,
       botToken: "123456:test-token",
       databasePath: "./test-data/bot.sqlite",

@@ -117,6 +117,18 @@ export function replaceAction(db: SQLiteDatabase, policy: Timing & { kind: strin
   })();
 }
 
+export function applyTiming(db: SQLiteDatabase, action: Action, timing: Timing): Action {
+  if (action.intervalMs !== timing.intervalMs || action.overdueAfterMs !== timing.overdueAfterMs) {
+    return replaceAction(db, { ...timing, kind: action.kind }, action);
+  }
+  // Preserve the last successful send when changing only the repeat period.
+  if (action.repeatEveryMs === timing.repeatEveryMs) return action;
+  validateTiming(timing);
+  db.prepare("UPDATE scheduled_actions SET repeat_every_ms=? WHERE id=? AND state='pending'")
+    .run(timing.repeatEveryMs, action.id);
+  return { ...action, repeatEveryMs: timing.repeatEveryMs };
+}
+
 export function actionState(action: Pick<Action, "dueAtMs" | "overdueAfterMs">, now: number) {
   if (now < action.dueAtMs) return "normal";
   return now - action.dueAtMs < action.overdueAfterMs ? "due" : "overdue";

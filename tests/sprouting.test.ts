@@ -9,7 +9,7 @@ import { getProcedureStatuses, initializeRoutines } from "../src/care-service.js
 import { ensureAppState } from "../src/database/app-state.js";
 import { schedule } from "../src/scheduling.js";
 import {
-  completeSprouting, drain, emptyContainer, transfer, readSprouting, sproutKey, sproutKinds, startSoaking, undoSprouting,
+  completeSprouting, drain, emptyContainer, initializeSprouting, transfer, readSprouting, sproutKey, sproutKinds, startSoaking, undoSprouting,
 } from "../src/sprouting.js";
 
 const chat = -100;
@@ -18,6 +18,27 @@ const state = () => readSprouting(db, chat);
 
 beforeEach(() => { db = openDatabase(":memory:"); });
 afterEach(() => { db.close(); });
+
+it("reschedules an active batch from each actual mark and preserves the batch on restart", () => {
+  const timings = {
+    drain: { intervalMs: 8 * hour, overdueAfterMs: hour, repeatEveryMs: null },
+    transfer: { intervalMs: 16 * hour, overdueAfterMs: 3 * hour, repeatEveryMs: hour },
+  };
+  initializeSprouting(db, chat, timings);
+  expect(state().hasHistory).toBe(false);
+  startSoaking(db, 0, mark(1));
+  const first = state().action!;
+  initializeSprouting(db, chat, timings);
+  expect(state().action).toMatchObject({ ...timings.drain, dueAtMs: 9 * hour, payload: first.payload });
+  expect(completeSprouting(db, first, mark(10)).kind).toBe("stale");
+  completeSprouting(db, state().action!, mark(10));
+  initializeSprouting(db, chat, timings);
+  const next = state().action!;
+  expect(next).toMatchObject({ ...timings.transfer, dueAtMs: 26 * hour, payload: first.payload });
+  initializeSprouting(db, chat, timings);
+  expect(state().action).toEqual(next);
+  expect(completeSprouting(db, next, mark(26)).kind).toBe("sprouted");
+});
 
 it("opens without creating state or scheduling anything", () => {
   expect(state()).toEqual({
